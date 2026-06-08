@@ -10,7 +10,7 @@ export type ToolCallData = {
 
 type UseGeminiLiveOptions = {
   apiKey: string;
-  onToolCall?: (toolCall: ToolCallData["functionCall"]) => Promise<any>;
+  onToolCall?: (toolCall: ToolCallData["functionCall"], context: { addMessage: (text: string, role?: string) => void }) => Promise<any>;
   systemInstruction?: string;
   tools?: any[];
   isPassiveMode?: boolean;
@@ -23,6 +23,8 @@ export function useGeminiLive({ apiKey, onToolCall, systemInstruction, tools, is
   const [isConnected, setIsConnected] = useState(false);
   const [messages, setMessages] = useState<string[]>([]);
   const [userTranscript, setUserTranscript] = useState<string>("");
+  const [isMicMuted, setIsMicMuted] = useState<boolean>(false);
+  const isMicMutedRef = useRef<boolean>(false);
 
   const websocketRef = useRef<WebSocket | null>(null);
 
@@ -159,7 +161,11 @@ export function useGeminiLive({ apiKey, onToolCall, systemInstruction, tools, is
         if (data.toolCall?.functionCalls) {
           for (const call of data.toolCall.functionCalls) {
             if (onToolCall) {
-              const result = await onToolCall(call);
+              const result = await onToolCall(call, {
+                addMessage: (text, role = 'System') => {
+                  setMessages(prev => [...prev, `${role}: ${text}`]);
+                }
+              });
               const toolResponse = {
                 toolResponse: {
                   functionResponses: [{
@@ -238,7 +244,7 @@ export function useGeminiLive({ apiKey, onToolCall, systemInstruction, tools, is
   const audioChunkCountRef = useRef<number>(0);
 
   const sendAudioData = useCallback((base64Data: string) => {
-    if (websocketRef.current && websocketRef.current.readyState === WebSocket.OPEN) {
+    if (websocketRef.current && websocketRef.current.readyState === WebSocket.OPEN && !isMicMutedRef.current) {
       audioChunkCountRef.current += 1;
       if (audioChunkCountRef.current % 50 === 0) {
         console.log("Sending audio chunk...", base64Data.substring(0, 20) + "...");
@@ -349,6 +355,15 @@ export function useGeminiLive({ apiKey, onToolCall, systemInstruction, tools, is
     };
   }, [disconnect]);
 
+  const addMessage = useCallback((text: string, role: string = 'System') => {
+    setMessages(prev => [...prev, `${role}: ${text}`]);
+  }, []);
+
+  const toggleMic = useCallback(() => {
+    isMicMutedRef.current = !isMicMutedRef.current;
+    setIsMicMuted(isMicMutedRef.current);
+  }, []);
+
   return {
     isConnected,
     connect,
@@ -356,7 +371,10 @@ export function useGeminiLive({ apiKey, onToolCall, systemInstruction, tools, is
     captureMedia,
     messages,
     userTranscript,
-    sendClientText
+    sendClientText,
+    addMessage,
+    isMicMuted,
+    toggleMic
   };
 }
 

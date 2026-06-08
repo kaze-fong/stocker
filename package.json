@@ -9,8 +9,11 @@
     "lint": "next lint"
   },
   "dependencies": {
+    "@elastic/elasticsearch": "^9.4.2",
+    "@google-cloud/dialogflow-cx": "^5.8.2",
     "@google/genai": "^1.45.0",
     "@react-oauth/google": "^0.13.4",
+    "dotenv": "^17.4.2",
     "firebase": "^12.10.0",
     "html2pdf.js": "^0.14.0",
     "lucide-react": "^0.577.0",

@@ -2,8 +2,6 @@
 
 import { useEffect, useState, useMemo } from "react";
 import Link from "next/link";
-import { collection, onSnapshot, query, orderBy, deleteDoc, doc } from "firebase/firestore";
-import { db } from "@/lib/firebase";
 import { Mic, Search, Filter, PackageSearch, Trash2, ExternalLink, Activity, Download, FileSpreadsheet, FileDown } from "lucide-react";
 import { GoogleOAuthProvider, useGoogleLogin } from '@react-oauth/google';
 
@@ -12,19 +10,27 @@ function DashboardContent() {
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedCategory, setSelectedCategory] = useState<string>("All");
 
+  const fetchInventory = async () => {
+    try {
+      const res = await fetch("/api/inventory");
+      const data = await res.json();
+      if (data.items) {
+        setInventory(data.items);
+      }
+    } catch (error) {
+      console.error("Error fetching inventory from Elastic:", error);
+    }
+  };
+
   useEffect(() => {
-    const q = query(collection(db, "inventory"), orderBy("updatedAt", "desc"));
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const items = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-      setInventory(items);
-    });
-    return () => unsubscribe();
+    fetchInventory();
   }, []);
 
   const handleDelete = async (id: string) => {
     try {
       if (confirm("Are you sure you want to delete this item?")) {
-        await deleteDoc(doc(db, "inventory", id));
+        await fetch(`/api/inventory?id=${id}`, { method: 'DELETE' });
+        fetchInventory();
       }
     } catch (error) {
       console.error("Error deleting item:", error);

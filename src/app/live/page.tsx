@@ -4,9 +4,8 @@ import { useRef, useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useGeminiLive } from "@/hooks/useGeminiLive";
-import { Camera, Mic, Play, Square, PackageSearch, Trash2, ExternalLink, Table } from "lucide-react";
-import { collection, onSnapshot, query, orderBy, getDocs, where, addDoc, updateDoc, doc, serverTimestamp, deleteDoc } from "firebase/firestore";
-import { db } from "@/lib/firebase";
+import { Camera, Mic, MicOff, Play, Square, PackageSearch, Trash2, ExternalLink, Table, Send } from "lucide-react";
+
 
 export default function Home() {
   const router = useRouter();
@@ -16,10 +15,13 @@ export default function Home() {
 
   const [inventory, setInventory] = useState<any[]>([]);
   const [isInventoryExpanded, setIsInventoryExpanded] = useState(false);
+  const [highlightedItemId, setHighlightedItemId] = useState<string | null>(null);
+  const [chatInput, setChatInput] = useState("");
 
   const handleDelete = async (id: string) => {
     try {
-      await deleteDoc(doc(db, "inventory", id));
+      await fetch(`/api/inventory?id=${id}`, { method: 'DELETE' });
+      fetchInventory();
     } catch (error) {
       console.error("Error deleting item:", error);
     }
@@ -28,19 +30,13 @@ export default function Home() {
   const systemInstruction = `You are a warehouse inventory assistant interacting with the user via video and voice.
 
 CORE WORKFLOW:
-1. Identify the item the user shows (brand, model, color) AND actively determine its category (e.g., Food, Toy, Tool, Entertainment, Electronics, Clothing, etc).
-2. STRCITLY CHECK THE VIDEO FOR A PRICE TAG on the item. If you see ANY price tag on the item (e.g., a sticker showing RM 4.35), YOU MUST POINT IT OUT AND ASK "I see a price tag for RM X.XX, would you like to use that as the unit price?" DO NOT ask for the price blindly if a tag is visible.
-3. If no price tag is visible and the user hasn't mentioned the unit price, ask them for the unit price in RM (Malaysian Ringgit).
-4. Ask them how many items to add to inventory.
+1. FOR ANY QUESTIONS ABOUT INVENTORY (e.g., "Do we have mice?", "How many jackets are left?", "Where is the coffee mug?"), YOU MUST call the \`ask_agent_builder\` tool to search the enterprise Elastic database. DO NOT answer from your own memory.
+2. If the user wants to ADD or UPDATE an item, identify the item they are showing on camera (brand, model, color).
+3. Check for a price tag on the video. If you see one, ask to confirm the price. Otherwise, ask the user for the unit price in RM.
+4. Ask for the quantity to add.
+5. Once you have the item name, details, quantity, and unit price, call the \`update_inventory\` tool.`;
 
-VERY IMPORTANT:
-1. If the item you see ALREADY EXISTS in the current inventory list below, you MUST use the EXACT \`itemName\` from the list. Do not invent a new name.
-2. Once you have the item name, details, quantity, and unit price, call the \`update_inventory\` tool and verbally confirm to the user.
-
-Current Inventory List:
-${inventory.length > 0 ? inventory.map(i => "- " + i.itemName).join('\n') : "Empty"}`;
-
-  const { isConnected, connect, disconnect, captureMedia, messages, userTranscript } = useGeminiLive({
+  const { isConnected, connect, disconnect, captureMedia, messages, userTranscript, sendClientText, isMicMuted, toggleMic } = useGeminiLive({
     apiKey,
     systemInstruction,
     tools: [{
@@ -74,10 +70,24 @@ ${inventory.length > 0 ? inventory.map(i => "- " + i.itemName).join('\n') : "Emp
             },
             required: ["itemName", "quantity", "category"]
           }
+        },
+        {
+          name: "ask_agent_builder",
+          description: "Ask the enterprise Agent Builder to search for an item, check stock, or find a location in the Elastic database.",
+          parameters: {
+            type: "object",
+            properties: {
+              question: {
+                type: "string",
+                description: "The user's question, exactly as they asked it. E.g., 'How many wireless mice do we have?'"
+              }
+            },
+            required: ["question"]
+          }
         }
       ]
     }],
-    onToolCall: async (toolCall) => {
+    onToolCall: async (toolCall, context) => {
       if (toolCall.name === "update_inventory") {
         console.log("Gemini called update_inventory with:", toolCall.args);
         const { itemName, quantity, details, unitPrice, category } = toolCall.args;
@@ -132,62 +142,78 @@ ${inventory.length > 0 ? inventory.map(i => "- " + i.itemName).join('\n') : "Emp
         // -----------------------------------------------------
 
         try {
-          const inventoryRef = collection(db, "inventory");
-          const allDocsSnapshot = await getDocs(inventoryRef);
-
-          let matchedDocId = null;
-          let currentQty = 0;
-          let matchedItemName = itemName.trim();
-
-          const searchName = itemName.trim().toLowerCase();
-
-          allDocsSnapshot.forEach(docSnap => {
-            const data = docSnap.data();
-            const existingName = (data.itemName || "").trim().toLowerCase();
-
-            // Match exactly ignoring case, or if one contains the other and is long enough
-            if (existingName === searchName ||
-              (existingName.length > 5 && searchName.length > 5 &&
-                (existingName.includes(searchName) || searchName.includes(existingName)))) {
-              matchedDocId = docSnap.id;
-              currentQty = data.quantity || 0;
-              matchedItemName = data.itemName; // preserve original exact name
-            }
-          });
-
-          if (matchedDocId) {
-            // Update existing
-            const updatePayload: any = {
-              quantity: currentQty + quantity,
-              updatedAt: serverTimestamp()
-            };
-            if (itemImage) updatePayload.image = itemImage;
-            if (unitPrice !== undefined) updatePayload.unitPrice = unitPrice;
-            if (category) updatePayload.category = category;
-            if (itemUrl) updatePayload.url = itemUrl;
-            if (itemSnippet) updatePayload.snippet = itemSnippet;
-
-            await updateDoc(doc(db, "inventory", matchedDocId), updatePayload);
-            return { success: true, message: `Updated quantity of ${matchedItemName} by ${quantity}. New total: ${currentQty + quantity}` };
-          } else {
-            // Add new
-            await addDoc(inventoryRef, {
-              itemName: matchedItemName,
+          const res = await fetch("/api/inventory", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              itemName: itemName.trim(),
               quantity,
               details: details || "",
               category: category || "Uncategorized",
               unitPrice: unitPrice || 0,
               image: itemImage,
               url: itemUrl,
-              snippet: itemSnippet,
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp()
-            });
-            return { success: true, message: `Added new item: ${matchedItemName} with quantity ${quantity}` };
+              snippet: itemSnippet
+            })
+          });
+          const data = await res.json();
+          fetchInventory(); // refresh list
+          return data;
+        } catch (error: any) {
+          console.error("Elastic API error:", error);
+          return { success: false, error: error.message };
+        }
+      } else if (toolCall.name === "ask_agent_builder") {
+        console.log("Gemini called ask_agent_builder with:", toolCall.args);
+        try {
+          const res = await fetch("/api/agent", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ message: toolCall.args.question }),
+          });
+          const data = await res.json();
+          if (data.success) {
+            // Find and highlight matched item
+            try {
+              const invRes = await fetch("/api/inventory");
+              const invData = await invRes.json();
+              if (invData.items) {
+                const lowerQuestion = toolCall.args.question.toLowerCase();
+                const lowerAnswer = data.text.toLowerCase();
+                const items = invData.items;
+                const sortedItems = [...items].sort((a: any, b: any) => b.itemName.length - a.itemName.length);
+                const matchedItem = sortedItems.find((item: any) => {
+                   const name = item.itemName.toLowerCase();
+                   return lowerQuestion.includes(name) || lowerAnswer.includes(name);
+                });
+                
+                if (matchedItem) {
+                  setHighlightedItemId(matchedItem.id);
+                  setIsInventoryExpanded(true);
+                  const newInv = [...items];
+                  const idx = newInv.findIndex((i: any) => i.id === matchedItem.id);
+                  if (idx > -1) {
+                    const [item] = newInv.splice(idx, 1);
+                    newInv.unshift(item);
+                  }
+                  setInventory(newInv);
+                  setTimeout(() => setHighlightedItemId(null), 8000);
+                } else {
+                  setInventory(items);
+                }
+              }
+            } catch (err) {
+              console.error("Error highlighting item:", err);
+            }
+            context.addMessage(data.text, 'Database Agent');
+            return { answer: data.text };
+          } else {
+            context.addMessage(data.error, 'Database Agent');
+            return { error: data.error };
           }
         } catch (error: any) {
-          console.error("Firestore error:", error);
-          return { success: false, error: error.message };
+          console.error("Error calling Agent Builder API:", error);
+          return { error: "Failed to connect to Agent Builder" };
         }
       }
       return { error: "Unknown tool" };
@@ -196,19 +222,27 @@ ${inventory.length > 0 ? inventory.map(i => "- " + i.itemName).join('\n') : "Emp
 
   useEffect(() => {
     if (messagesEndRef.current) {
-      messagesEndRef.current.scrollIntoView({ behavior: "smooth" });
+      const parent = messagesEndRef.current.parentElement;
+      if (parent) {
+        parent.scrollTo({ top: parent.scrollHeight, behavior: "smooth" });
+      }
     }
   }, [messages]);
 
+  const fetchInventory = async () => {
+    try {
+      const res = await fetch("/api/inventory");
+      const data = await res.json();
+      if (data.items) {
+        setInventory(data.items);
+      }
+    } catch (error) {
+      console.error("Error fetching inventory from Elastic:", error);
+    }
+  };
+
   useEffect(() => {
-    // Listen to firestore inventory realtime
-    const q = query(collection(db, "inventory"), orderBy("updatedAt", "desc"));
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const items: any[] = [];
-      snapshot.forEach((doc) => items.push({ id: doc.id, ...doc.data() }));
-      setInventory(items);
-    });
-    return () => unsubscribe();
+    fetchInventory();
   }, []);
 
   useEffect(() => {
@@ -254,9 +288,14 @@ ${inventory.length > 0 ? inventory.map(i => "- " + i.itemName).join('\n') : "Emp
                   </h1>
                 </div>
                 <div className="flex gap-4 items-center shrink-0">
-                  <div className="bg-red-500 text-white px-4 py-2 rounded-full font-medium flex items-center gap-2 animate-pulse shadow-lg">
-                    <Mic className="w-4 h-4" /> Live
-                  </div>
+                  <button 
+                    onClick={toggleMic}
+                    className={`text-white px-4 py-2 rounded-full font-medium flex items-center gap-2 shadow-lg transition-colors ${isMicMuted ? 'bg-neutral-600' : 'bg-red-500 animate-pulse'}`}
+                    title="Toggle Microphone"
+                  >
+                    {isMicMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />} 
+                    {isMicMuted ? 'Muted' : 'Live'}
+                  </button>
                   <button
                     onClick={() => {
                       disconnect();
@@ -317,7 +356,11 @@ ${inventory.length > 0 ? inventory.map(i => "- " + i.itemName).join('\n') : "Emp
                     inventory.map((item) => (
                       <div 
                         key={item.id} 
-                        className={`relative bg-neutral-800/60 backdrop-blur-md rounded-xl flex items-center justify-between group hover:bg-neutral-700/60 transition-colors border border-neutral-700/30 ${isInventoryExpanded ? 'gap-4 p-4' : 'flex-col gap-3 p-3 cursor-pointer'}`}
+                        className={`relative backdrop-blur-md rounded-xl flex items-center justify-between group transition-all border ${isInventoryExpanded ? 'gap-4 p-4' : 'flex-col gap-3 p-3 cursor-pointer'} ${
+                          highlightedItemId === item.id 
+                            ? 'bg-blue-600/40 border-blue-400 shadow-[0_0_15px_rgba(59,130,246,0.5)]' 
+                            : 'bg-neutral-800/60 hover:bg-neutral-700/60 border-neutral-700/30'
+                        }`}
                         onClick={() => {
                            if (!isInventoryExpanded) setIsInventoryExpanded(true);
                         }}
@@ -396,7 +439,7 @@ ${inventory.length > 0 ? inventory.map(i => "- " + i.itemName).join('\n') : "Emp
               <span>Live Chat</span>
               <span className="text-xs font-normal text-neutral-400 bg-neutral-800/80 px-2 py-1 rounded-full">{messages.length} messages</span>
             </h3>
-            <div className="flex flex-col gap-4 overflow-y-auto pr-2 pb-2 h-full">
+            <div className="flex-1 flex flex-col gap-4 overflow-y-auto pr-2 pb-2 min-h-0">
               {messages.length === 0 ? (
                 <div className="flex flex-col items-center justify-center py-8 opacity-50">
                   <Mic className="w-8 h-8 mb-2" />
@@ -405,19 +448,50 @@ ${inventory.length > 0 ? inventory.map(i => "- " + i.itemName).join('\n') : "Emp
               ) : (
                 messages.map((msg, idx) => {
                   const isUser = msg.startsWith('User:');
-                  const text = msg.replace(/^(User|Gemini):\s*/, '');
+                  const isDbAgent = msg.startsWith('Database Agent:');
+                  const isGemini = !isUser && !isDbAgent;
+                  const text = msg.replace(/^(User|Gemini|Database Agent):\s*/, '');
                   return (
-                    <div key={idx} className={`p-3.5 rounded-2xl max-w-[85%] text-sm shadow-md flex flex-col ${isUser ? 'bg-[#005c4b]/80 text-[#e9edef] ml-auto rounded-tr-sm border border-[#005c4b]' : 'bg-[#202c33]/90 text-[#e9edef] mr-auto rounded-tl-sm border border-[#2a3942]'}`}>
-                      <span className={`text-[11px] font-bold mb-1 opacity-70 ${isUser ? 'text-green-300' : 'text-blue-300'}`}>
-                        {isUser ? 'You' : 'Inventory Assistant'}
+                    <div key={idx} className={`p-3.5 rounded-2xl max-w-[85%] text-sm shadow-md flex flex-col ${isUser ? 'bg-[#005c4b]/80 text-[#e9edef] ml-auto rounded-tr-sm border border-[#005c4b]' : isDbAgent ? 'bg-indigo-900/80 text-indigo-100 mr-auto rounded-tl-sm border border-indigo-700/50' : 'bg-[#202c33]/90 text-[#e9edef] mr-auto rounded-tl-sm border border-[#2a3942]'}`}>
+                      <span className={`text-[11px] font-bold mb-1 opacity-70 flex items-center gap-1 ${isUser ? 'text-green-300' : isDbAgent ? 'text-indigo-300' : 'text-blue-300'}`}>
+                        {isUser ? 'You' : isDbAgent ? 'Database Search Result' : 'Inventory Assistant'}
                       </span>
-                      <div className="whitespace-pre-wrap leading-relaxed">{text}</div>
+                      <div className={`whitespace-pre-wrap leading-relaxed ${isDbAgent ? 'font-mono text-xs' : ''}`}>{text}</div>
                     </div>
                   );
                 })
               )}
               <div ref={messagesEndRef} />
             </div>
+
+            {/* Chat Input */}
+            <form 
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (chatInput.trim()) {
+                  sendClientText(chatInput.trim());
+                  setChatInput("");
+                }
+              }}
+              className="mt-4 flex gap-2 w-full max-w-3xl mx-auto shrink-0"
+            >
+              <input 
+                type="text" 
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                placeholder="Type a message to the agent..." 
+                className="flex-1 bg-neutral-800/80 border border-neutral-700 rounded-full px-4 py-2 text-sm focus:outline-none focus:border-blue-500 text-white placeholder-neutral-400"
+              />
+              <button 
+                type="submit" 
+                disabled={!chatInput.trim()}
+                className="bg-blue-600 hover:bg-blue-500 disabled:opacity-50 disabled:hover:bg-blue-600 text-white rounded-full p-2 w-10 h-10 flex items-center justify-center shrink-0 transition-colors"
+                title="Send Message"
+              >
+                <Send className="w-4 h-4" />
+              </button>
+            </form>
+
           </div>
         </div>
       )}
