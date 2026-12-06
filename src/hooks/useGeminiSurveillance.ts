@@ -26,6 +26,10 @@ export function useGeminiSurveillance({ apiKey, onToolCall, systemInstruction, t
   const websocketRef = useRef<WebSocket | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const videoIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  const isTurnInProgressRef = useRef(false);
+  const isToolCallPendingRef = useRef(false);
+  const lastTurnEndTimeRef = useRef(0);
+  const thoughtTurnOpenRef = useRef(false);
   const isMounted = useRef(true);
 
   useEffect(() => {
@@ -44,6 +48,10 @@ export function useGeminiSurveillance({ apiKey, onToolCall, systemInstruction, t
       websocketRef.current = ws;
 
       ws.onopen = () => {
+        if (websocketRef.current !== ws) {
+          ws.close();
+          return;
+        }
         setIsConnected(true);
         console.log("Surveillance connected to Gemini 3.1 Live");
 
@@ -63,19 +71,6 @@ export function useGeminiSurveillance({ apiKey, onToolCall, systemInstruction, t
 
         ws.send(JSON.stringify(setupMessage));
         console.log("Sent setup message (v1beta)");
-
-        const initialMessage = {
-          clientContent: {
-            turns: [
-              {
-                role: "user",
-                parts: [{ text: "Surveillance camera active. Observing for movement." }]
-              }
-            ],
-            turnComplete: true
-          }
-        };
-        ws.send(JSON.stringify(initialMessage));
       };
 
       ws.onmessage = async (event) => {
@@ -93,10 +88,20 @@ export function useGeminiSurveillance({ apiKey, onToolCall, systemInstruction, t
 
         console.log("Server Message:", data);
 
+        if (data.setupComplete) {
+          isTurnInProgressRef.current = true;
+          ws.send(JSON.stringify({
+            realtimeInput: {
+              text: "Surveillance camera active. Observing for movement."
+            }
+          }));
+        }
+
         if (data.serverContent?.modelTurn?.parts) {
+          isTurnInProgressRef.current = true;
           for (const part of data.serverContent.modelTurn.parts) {
             if (part.text) {
-              setMessages(prev => [...prev, `Gemini: ${part.text}`]);
+              setMessages(prev => [...prev.slice(-19), `Gemini: ${part.text}`]);
             }
           }
         }
@@ -107,44 +112,71 @@ export function useGeminiSurveillance({ apiKey, onToolCall, systemInstruction, t
           data.output_transcription;
 
         if (transcription && typeof transcription === 'string') {
+          isTurnInProgressRef.current = true;
           setMessages(prev => {
             const last = prev[prev.length - 1];
-            if (last && last.startsWith('Gemini (Thought):')) {
+            if (thoughtTurnOpenRef.current && last && last.startsWith('Gemini (Thought):')) {
               return [...prev.slice(0, -1), last + transcription];
             } else {
-              return [...prev, `Gemini (Thought): ${transcription}`];
+              thoughtTurnOpenRef.current = true;
+              return [...prev.slice(-19), `Gemini (Thought): ${transcription}`];
             }
           });
         }
 
+        if (data.serverContent?.turnComplete || data.serverContent?.interrupted) {
+          isTurnInProgressRef.current = false;
+          thoughtTurnOpenRef.current = false;
+          lastTurnEndTimeRef.current = Date.now();
+        }
+
         if (data.toolCall?.functionCalls) {
-          for (const call of data.toolCall.functionCalls) {
-            if (onToolCall) {
-              const result = await onToolCall(call);
-              const toolResponse = {
-                toolResponse: {
-                  functionResponses: [{
-                    id: call.id,
-                    name: call.name,
-                    response: { result }
-                  }]
+          isToolCallPendingRef.current = true;
+          try {
+            for (const call of data.toolCall.functionCalls) {
+              if (onToolCall) {
+                const result = await onToolCall(call);
+                const toolResponse = {
+                  toolResponse: {
+                    functionResponses: [{
+                      id: call.id,
+                      name: call.name,
+                      response: { result }
+                    }]
+                  }
+                };
+                if (ws.readyState === WebSocket.OPEN) {
+                  ws.send(JSON.stringify(toolResponse));
                 }
-              };
-              ws.send(JSON.stringify(toolResponse));
+              }
             }
+          } finally {
+            isToolCallPendingRef.current = false;
           }
         }
       };
 
       ws.onerror = (err) => {
         console.error("WebSocket error", err);
-        setIsConnected(false);
+        if (websocketRef.current === ws) {
+          setIsConnected(false);
+        }
       };
 
       ws.onclose = (event) => {
-        setIsConnected(false);
         console.log(`WebSocket closed with code: ${event.code}, reason: ${event.reason}`);
-        websocketRef.current = null;
+        if (websocketRef.current === ws) {
+          websocketRef.current = null;
+          setIsConnected(false);
+          if (videoIntervalRef.current) {
+            clearInterval(videoIntervalRef.current);
+            videoIntervalRef.current = null;
+          }
+          isTurnInProgressRef.current = false;
+          isToolCallPendingRef.current = false;
+          thoughtTurnOpenRef.current = false;
+          lastTurnEndTimeRef.current = 0;
+        }
       };
 
     } catch (err) {
@@ -165,6 +197,10 @@ export function useGeminiSurveillance({ apiKey, onToolCall, systemInstruction, t
       clearInterval(videoIntervalRef.current);
       videoIntervalRef.current = null;
     }
+    isTurnInProgressRef.current = false;
+    isToolCallPendingRef.current = false;
+    thoughtTurnOpenRef.current = false;
+    lastTurnEndTimeRef.current = 0;
     setIsConnected(false);
   }, []);
 
@@ -181,6 +217,9 @@ export function useGeminiSurveillance({ apiKey, onToolCall, systemInstruction, t
 
       console.log("Camera access granted, attaching to video element.");
 
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t: MediaStreamTrack) => t.stop());
+      }
       streamRef.current = stream;
       videoElement.srcObject = stream;
 
@@ -214,6 +253,10 @@ export function useGeminiSurveillance({ apiKey, onToolCall, systemInstruction, t
         const dataUrl = canvas.toDataURL('image/jpeg', 0.5);
         const base64Data = dataUrl.split(',')[1];
 
+        if (isToolCallPendingRef.current) {
+          return;
+        }
+
         try {
           ws.send(JSON.stringify({
             realtimeInput: {
@@ -223,6 +266,20 @@ export function useGeminiSurveillance({ apiKey, onToolCall, systemInstruction, t
               }
             }
           }));
+          // Without audio/VAD, Gemini Live buffers video until a turn is triggered.
+          // Only trigger a new check after the previous turn has completed + cooled down.
+          if (
+            !isTurnInProgressRef.current &&
+            lastTurnEndTimeRef.current > 0 &&
+            Date.now() - lastTurnEndTimeRef.current >= 4000
+          ) {
+            isTurnInProgressRef.current = true;
+            ws.send(JSON.stringify({
+              realtimeInput: {
+                text: "Check the recent video frames. If an item was moved from one location to another, call move_item immediately."
+              }
+            }));
+          }
           console.log("Sent frame successfully.");
         } catch (e) {
           console.error("Error sending frame:", e);

@@ -15,6 +15,26 @@ export default function SurveillanceCameraMode() {
 
   const [eventLogs, setEventLogs] = useState<string[]>([]);
   const [currentTime, setCurrentTime] = useState("");
+  const [inventoryNames, setInventoryNames] = useState<string[] | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    getDocs(collection(db, "inventory"))
+      .then((snapshot) => {
+        if (!active) return;
+        const names = snapshot.docs
+          .map((d) => (d.data().itemName || "").trim())
+          .filter(Boolean);
+        setInventoryNames(names);
+      })
+      .catch((err) => {
+        console.error("Failed to load inventory names for surveillance:", err);
+        if (active) setInventoryNames([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -23,12 +43,18 @@ export default function SurveillanceCameraMode() {
     return () => clearInterval(timer);
   }, []);
 
-  const systemInstruction = `You are a passive warehouse surveillance camera processing real-time video. 
+  const systemInstruction = useMemo(() => {
+    const knownItemsList = inventoryNames && inventoryNames.length > 0
+      ? `\n\nKnown inventory items (ALWAYS use the exact matching name from this list when calling \`move_item\`):\n${inventoryNames.map((n) => `- ${n}`).join("\n")}`
+      : "";
+
+    return `You are a passive warehouse surveillance camera processing real-time video. 
 You watch for objects being moved from one surface/location to another. 
 When you witness a human moving an item from a source location to a destination location, identify the item, source, destination, and quantity automatically. 
 Look for physical labels on shelves, tables, or containers to identify the location names (e.g., "Shelf 1", "Container"). If there are no labels, use a descriptive name like "Table" or "Shelf".
 When you confidently see an item being moved, IMMEDIATELY call the \`move_item\` tool.
-If you see any movement, you can output a short text description of what you see.`;
+If you see any movement, you can output a short text description of what you see.${knownItemsList}`;
+  }, [inventoryNames]);
 
   const addLog = (message: string) => {
     setEventLogs(prev => [...prev, `[${new Date().toLocaleTimeString()}] ${message}`]);
@@ -135,7 +161,7 @@ If you see any movement, you can output a short text description of what you see
     return { success: false, message: "Unknown tool" };
   }, []); // addLog isn't memoized properly, but we can safely omit it or rely on setEventLogs closure
 
-  const { isConnected, connect, disconnect, captureMedia } = useGeminiSurveillance({
+  const { isConnected, connect, disconnect, captureMedia, messages } = useGeminiSurveillance({
     apiKey,
     systemInstruction,
     tools,
@@ -146,12 +172,13 @@ If you see any movement, you can output a short text description of what you see
     if (messagesEndRef.current) {
       messagesEndRef.current.scrollIntoView({ behavior: "smooth" });
     }
-  }, [eventLogs]);
+  }, [eventLogs, messages]);
 
   useEffect(() => {
+    if (inventoryNames === null) return;
     connect();
     return () => disconnect();
-  }, [connect, disconnect]);
+  }, [inventoryNames, connect, disconnect]);
 
   useEffect(() => {
     if (isConnected && videoRef.current) {
@@ -183,7 +210,7 @@ If you see any movement, you can output a short text description of what you see
             <div className="flex items-center gap-2 bg-black/60 p-3 rounded border border-green-500/30 shadow-[0_0_10px_rgba(34,197,94,0.2)]">
               <Cctv className="w-6 h-6 text-green-500 animate-[pulse_2s_ease-in-out_infinite]" />
               <div className="flex flex-col">
-                <span className="font-bold text-lg leading-none">CAM 01 // SURVEILLANCE</span>
+                <span className="font-bold text-lg leading-none">CAM 01</span>
                 <span className="text-xs text-green-700">AI MOVEMENT TRACKING LOGIC </span>
               </div>
             </div>
@@ -223,17 +250,24 @@ If you see any movement, you can output a short text description of what you see
           </div>
 
           <div className="flex-1 overflow-y-auto p-4 flex flex-col gap-3 text-sm">
-            {eventLogs.length === 0 ? (
+            {eventLogs.length === 0 && messages.length === 0 ? (
               <div className="text-green-800 flex flex-col items-center justify-center h-full opacity-60 space-y-3">
                 <History className="w-8 h-8" />
                 <span>WAITING FOR MOVEMENT...</span>
               </div>
             ) : (
-              eventLogs.map((log, idx) => (
-                <div key={idx} className="border-l-2 border-green-500 pl-3 py-1 font-mono hover:bg-green-900/20 transition-colors">
-                  {log}
-                </div>
-              ))
+              <>
+                {eventLogs.map((log, idx) => (
+                  <div key={`log-${idx}`} className="border-l-2 border-green-500 pl-3 py-1 font-mono hover:bg-green-900/20 transition-colors">
+                    {log}
+                  </div>
+                ))}
+                {messages.map((msg, idx) => (
+                  <div key={`msg-${idx}`} className="border-l-2 border-emerald-400/70 text-emerald-300 pl-3 py-1 font-mono hover:bg-green-900/20 transition-colors">
+                    {msg}
+                  </div>
+                ))}
+              </>
             )}
             <div ref={messagesEndRef} />
           </div>
