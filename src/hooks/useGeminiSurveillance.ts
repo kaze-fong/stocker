@@ -13,6 +13,7 @@ type UseGeminiSurveillanceOptions = {
   onToolCall?: (toolCall: ToolCallData["functionCall"]) => Promise<any>;
   systemInstruction?: string;
   tools?: any[];
+  activePersonName?: string | null;
 };
 
 const HOST = "generativelanguage.googleapis.com";
@@ -20,7 +21,7 @@ const MODEL = "models/gemini-3.1-flash-live-preview";
 // const MODEL = "models/gemini-2.5-flash-native-audio-latest";
 // reference: https://ai.google.dev/api/live
 
-export function useGeminiSurveillance({ apiKey, onToolCall, systemInstruction, tools }: UseGeminiSurveillanceOptions) {
+export function useGeminiSurveillance({ apiKey, onToolCall, systemInstruction, tools, activePersonName }: UseGeminiSurveillanceOptions) {
   const [isConnected, setIsConnected] = useState(false);
   const [messages, setMessages] = useState<string[]>([]);
   const websocketRef = useRef<WebSocket | null>(null);
@@ -30,7 +31,12 @@ export function useGeminiSurveillance({ apiKey, onToolCall, systemInstruction, t
   const isToolCallPendingRef = useRef(false);
   const lastTurnEndTimeRef = useRef(0);
   const thoughtTurnOpenRef = useRef(false);
+  const activePersonNameRef = useRef<string | null>(activePersonName ?? null);
   const isMounted = useRef(true);
+
+  useEffect(() => {
+    activePersonNameRef.current = activePersonName ?? null;
+  }, [activePersonName]);
 
   useEffect(() => {
     isMounted.current = true;
@@ -274,9 +280,12 @@ export function useGeminiSurveillance({ apiKey, onToolCall, systemInstruction, t
             Date.now() - lastTurnEndTimeRef.current >= 4000
           ) {
             isTurnInProgressRef.current = true;
+            const personPrefix = activePersonNameRef.current
+              ? `Active person in frame: ${activePersonNameRef.current}. `
+              : "";
             ws.send(JSON.stringify({
               realtimeInput: {
-                text: "Check the recent video frames. If an item was moved from one location to another, call move_item immediately."
+                text: `${personPrefix}Check the recent video frames. If an item was moved from one location to another, call move_item immediately.`
               }
             }));
           }

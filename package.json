@@ -11,6 +11,7 @@
   "dependencies": {
     "@google/genai": "^1.45.0",
     "@react-oauth/google": "^0.13.4",
+    "@vladmandic/face-api": "^1.7.15",
     "firebase": "^12.10.0",
     "html2pdf.js": "^0.14.0",
     "lucide-react": "^0.577.0",

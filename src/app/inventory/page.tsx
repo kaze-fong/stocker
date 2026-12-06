@@ -1,14 +1,21 @@
 "use client";
 
-import { useEffect, useState, useMemo } from "react";
+import { useEffect, useState, useMemo, Fragment } from "react";
 import Link from "next/link";
-import { collection, onSnapshot, query, orderBy, deleteDoc, doc } from "firebase/firestore";
+import { collection, onSnapshot, query, orderBy, deleteDoc, doc, limit, getDocs, updateDoc, writeBatch } from "firebase/firestore";
 import { db } from "@/lib/firebase";
-import { Mic, Search, Filter, PackageSearch, Trash2, ExternalLink, Activity, Download, FileSpreadsheet, FileDown } from "lucide-react";
+import { Mic, Search, Filter, PackageSearch, Trash2, ExternalLink, Activity, Download, FileSpreadsheet, FileDown, Users, ChevronDown, ChevronRight, MapPin, ArrowRight, RotateCcw } from "lucide-react";
 import { GoogleOAuthProvider, useGoogleLogin } from '@react-oauth/google';
+import { PersonRecord, subscribeToPersons } from "@/lib/persons";
+import { PeopleManagerModal } from "@/components/PeopleManagerModal";
+import { mergeLocationMap, normalizeLocationName } from "@/lib/locations";
 
 function DashboardContent() {
   const [inventory, setInventory] = useState<any[]>([]);
+  const [movements, setMovements] = useState<any[]>([]);
+  const [expandedItemId, setExpandedItemId] = useState<string | null>(null);
+  const [persons, setPersons] = useState<PersonRecord[]>([]);
+  const [isPeopleModalOpen, setIsPeopleModalOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedCategory, setSelectedCategory] = useState<string>("All");
 
@@ -21,6 +28,25 @@ function DashboardContent() {
     return () => unsubscribe();
   }, []);
 
+  useEffect(() => {
+    const unsubscribe = subscribeToPersons(setPersons);
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    const q = query(collection(db, "stock_movements"), orderBy("timestamp", "desc"), limit(100));
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      const list = snapshot.docs.map((docSnap) => ({ id: docSnap.id, ...docSnap.data() }));
+      setMovements(list);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  const unassignedCount = useMemo(
+    () => persons.filter((p) => p.status === "unassigned" || !p.name).length,
+    [persons]
+  );
+
   const handleDelete = async (id: string) => {
     try {
       if (confirm("Are you sure you want to delete this item?")) {
@@ -28,6 +54,36 @@ function DashboardContent() {
       }
     } catch (error) {
       console.error("Error deleting item:", error);
+    }
+  };
+
+  const handleClearPositionHistory = async (item: any) => {
+    if (!confirm(`Clear all position & movement history for "${item.itemName}"?`)) {
+      return;
+    }
+    try {
+      await updateDoc(doc(db, "inventory", item.id), {
+        locations: {},
+      });
+
+      const targetName = (item.itemName || "").trim().toLowerCase();
+      const snapshot = await getDocs(collection(db, "stock_movements"));
+      const batch = writeBatch(db);
+      let count = 0;
+
+      snapshot.docs.forEach((docSnap) => {
+        const data = docSnap.data();
+        if ((data.item_name || "").trim().toLowerCase() === targetName) {
+          batch.delete(docSnap.ref);
+          count += 1;
+        }
+      });
+
+      if (count > 0) {
+        await batch.commit();
+      }
+    } catch (error) {
+      console.error("Error clearing position history:", error);
     }
   };
 
@@ -201,6 +257,18 @@ function DashboardContent() {
                   Start Session
                 </button>
               </Link>
+              <button
+                onClick={() => setIsPeopleModalOpen(true)}
+                className="relative flex items-center gap-2 px-4 py-2.5 bg-neutral-900/80 hover:bg-neutral-800 text-neutral-200 border border-neutral-700 hover:border-neutral-600 rounded-xl font-semibold transition-all shadow-lg"
+              >
+                <Users className="w-5 h-5 text-blue-400" />
+                People
+                {unassignedCount > 0 && (
+                  <span className="ml-1 px-2 py-0.5 text-xs font-bold bg-amber-500 text-black rounded-full">
+                    {unassignedCount}
+                  </span>
+                )}
+              </button>
             </div>
           </div>
 
@@ -338,72 +406,193 @@ function DashboardContent() {
                     </td>
                   </tr>
                 ) : (
-                  filteredInventory.map((item) => (
-                    <tr key={item.id} className="hover:bg-neutral-800/30 transition-colors group">
-                      <td className="px-6 py-4">
-                        <div className="flex items-center gap-4">
-                          <div className="w-12 h-12 rounded-xl bg-white flex items-center justify-center p-1 shrink-0 overflow-hidden shadow-sm border border-neutral-700/50">
-                            {item.image ? (
-                              <img src={item.image} alt={item.itemName} className="max-w-full max-h-full object-contain" />
+                  filteredInventory.map((item) => {
+                    const isExpanded = expandedItemId === item.id;
+                    const itemKey = (item.itemName || "").trim().toLowerCase();
+                    const itemMovements = movements
+                      .filter((m) => (m.item_name || "").trim().toLowerCase() === itemKey)
+                      .slice(0, 10);
+                    const locationEntries = Object.entries(mergeLocationMap(item.locations)) as [string, number][];
+
+                    return (
+                      <Fragment key={item.id}>
+                        <tr
+                          onClick={() => setExpandedItemId(isExpanded ? null : item.id)}
+                          className="hover:bg-neutral-800/30 transition-colors group cursor-pointer"
+                        >
+                          <td className="px-6 py-4">
+                            <div className="flex items-center gap-4">
+                              <span className="text-neutral-500 group-hover:text-neutral-300 transition-colors pdf-hide">
+                                {isExpanded ? (
+                                  <ChevronDown className="w-4 h-4" />
+                                ) : (
+                                  <ChevronRight className="w-4 h-4" />
+                                )}
+                              </span>
+                              <div className="w-12 h-12 rounded-xl bg-white flex items-center justify-center p-1 shrink-0 overflow-hidden shadow-sm border border-neutral-700/50">
+                                {item.image ? (
+                                  <img src={item.image} alt={item.itemName} className="max-w-full max-h-full object-contain" />
+                                ) : (
+                                  <PackageSearch className="w-6 h-6 text-neutral-400" />
+                                )}
+                              </div>
+                              <div>
+                                <div className="font-bold text-white text-base">{item.itemName}</div>
+                                {item.details && (
+                                  <div className="text-xs text-neutral-500 mt-1 line-clamp-1 max-w-xs">{item.details}</div>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                          <td className="px-6 py-4 text-center">
+                            {item.category ? (
+                              <span className="inline-block bg-purple-500/10 text-purple-400 text-xs px-3 py-1 rounded-full font-semibold border border-purple-500/20 whitespace-nowrap">
+                                {item.category}
+                              </span>
                             ) : (
-                              <PackageSearch className="w-6 h-6 text-neutral-400" />
+                              <span className="text-neutral-600 text-xs italic">None</span>
                             )}
-                          </div>
-                          <div>
-                            <div className="font-bold text-white text-base">{item.itemName}</div>
-                            {item.details && (
-                              <div className="text-xs text-neutral-500 mt-1 line-clamp-1 max-w-xs">{item.details}</div>
-                            )}
-                          </div>
-                        </div>
-                      </td>
-                      <td className="px-6 py-4 text-center">
-                        {item.category ? (
-                          <span className="inline-block bg-purple-500/10 text-purple-400 text-xs px-3 py-1 rounded-full font-semibold border border-purple-500/20 whitespace-nowrap">
-                            {item.category}
-                          </span>
-                        ) : (
-                          <span className="text-neutral-600 text-xs italic">None</span>
+                          </td>
+                          <td className="px-6 py-4 text-right font-medium text-neutral-300">
+                            {item.unitPrice ? `RM ${Number(item.unitPrice).toFixed(2)}` : '-'}
+                          </td>
+                          <td className="px-6 py-4 text-right">
+                            <span className="inline-block bg-blue-500/10 text-blue-400 px-3 py-1 rounded-lg font-bold border border-blue-500/20">
+                              {item.quantity}
+                            </span>
+                          </td>
+                          <td className="px-6 py-4 text-right">
+                            <span className="font-bold text-green-400">
+                              RM {(item.quantity * (item.unitPrice || 0)).toFixed(2)}
+                            </span>
+                          </td>
+                          <td className="px-6 py-4 text-center pdf-hide">
+                            <div className="flex items-center justify-center gap-3">
+                              {item.url ? (
+                                <a
+                                  href={item.url}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  onClick={(e) => e.stopPropagation()}
+                                  className="p-2 text-neutral-500 hover:text-blue-400 hover:bg-neutral-800 rounded-lg transition-colors"
+                                >
+                                  <ExternalLink className="w-5 h-5" />
+                                </a>
+                              ) : (
+                                <span className="p-2 w-9 h-9 inline-block" />
+                              )}
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleDelete(item.id);
+                                }}
+                                title="Delete item"
+                                className="p-2 text-neutral-500 hover:text-red-400 hover:bg-neutral-800 rounded-lg transition-colors"
+                              >
+                                <Trash2 className="w-5 h-5" />
+                              </button>
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleClearPositionHistory(item);
+                                }}
+                                title="Clear position history"
+                                className="p-2 text-neutral-500 hover:text-amber-400 hover:bg-neutral-800 rounded-lg transition-colors"
+                              >
+                                <RotateCcw className="w-5 h-5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+
+                        {isExpanded && (
+                          <tr className="bg-neutral-950/60 pdf-hide">
+                            <td colSpan={6} className="px-8 py-5 border-t border-neutral-800/60">
+                              <div className="flex flex-col gap-4">
+                                {/* Current Locations */}
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="text-xs font-semibold uppercase tracking-wider text-neutral-400 flex items-center gap-1.5 mr-2">
+                                    <MapPin className="w-3.5 h-3.5 text-amber-400" />
+                                    Positions:
+                                  </span>
+                                  {locationEntries.length === 0 ? (
+                                    <span className="text-xs text-neutral-500 italic">No recorded positions yet</span>
+                                  ) : (
+                                    locationEntries.map(([loc, qty]) => (
+                                      <span
+                                        key={loc}
+                                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border ${
+                                          qty > 0
+                                            ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                                            : "bg-neutral-900 text-neutral-500 border-neutral-800"
+                                        }`}
+                                      >
+                                        <span>{loc}</span>
+                                        <span className="opacity-80">({qty})</span>
+                                      </span>
+                                    ))
+                                  )}
+                                </div>
+
+                                {/* Latest 10 Movement Histories */}
+                                <div>
+                                  <div className="text-xs font-semibold uppercase tracking-wider text-neutral-400 mb-2">
+                                    Position History (Latest {Math.min(itemMovements.length, 10)})
+                                  </div>
+                                  {itemMovements.length === 0 ? (
+                                    <div className="text-xs text-neutral-500 italic">
+                                      No movement history recorded yet.
+                                    </div>
+                                  ) : (
+                                    <div className="space-y-2">
+                                      {itemMovements.map((m) => {
+                                        const ts = m.timestamp?.toDate ? m.timestamp.toDate().toLocaleString() : "Just now";
+                                        return (
+                                          <div
+                                            key={m.id}
+                                            className="flex flex-wrap items-center justify-between gap-2 bg-neutral-900/60 border border-neutral-800/80 rounded-xl px-3.5 py-2 text-xs"
+                                          >
+                                            <div className="flex flex-wrap items-center gap-2">
+                                              <span className="font-bold text-blue-400">{m.quantity}x</span>
+                                              <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 font-semibold">
+                                                {normalizeLocationName(m.source || "")}
+                                              </span>
+                                              <ArrowRight className="w-3.5 h-3.5 text-neutral-500" />
+                                              <span className="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 font-semibold">
+                                                {normalizeLocationName(m.destination || "")}
+                                              </span>
+                                              {m.person_name && (
+                                                <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 font-semibold">
+                                                  by {m.person_name}
+                                                </span>
+                                              )}
+                                            </div>
+                                            <span className="text-neutral-500">{ts}</span>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            </td>
+                          </tr>
                         )}
-                      </td>
-                      <td className="px-6 py-4 text-right font-medium text-neutral-300">
-                        {item.unitPrice ? `RM ${Number(item.unitPrice).toFixed(2)}` : '-'}
-                      </td>
-                      <td className="px-6 py-4 text-right">
-                        <span className="inline-block bg-blue-500/10 text-blue-400 px-3 py-1 rounded-lg font-bold border border-blue-500/20">
-                          {item.quantity}
-                        </span>
-                      </td>
-                      <td className="px-6 py-4 text-right">
-                        <span className="font-bold text-green-400">
-                          RM {(item.quantity * (item.unitPrice || 0)).toFixed(2)}
-                        </span>
-                      </td>
-                      <td className="px-6 py-4 text-center pdf-hide">
-                        <div className="flex items-center justify-center gap-3">
-                          {item.url ? (
-                            <a href={item.url} target="_blank" rel="noreferrer" className="p-2 text-neutral-500 hover:text-blue-400 hover:bg-neutral-800 rounded-lg transition-colors">
-                              <ExternalLink className="w-5 h-5" />
-                            </a>
-                          ) : (
-                            <span className="p-2 w-9 h-9 inline-block" />
-                          )}
-                          <button 
-                            onClick={() => handleDelete(item.id)}
-                            className="p-2 text-neutral-500 hover:text-red-400 hover:bg-neutral-800 rounded-lg transition-colors"
-                          >
-                            <Trash2 className="w-5 h-5" />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))
+                      </Fragment>
+                    );
+                  })
                 )}
               </tbody>
             </table>
           </div>
         </div>
       </div>
+
+      <PeopleManagerModal
+        isOpen={isPeopleModalOpen}
+        onClose={() => setIsPeopleModalOpen(false)}
+        persons={persons}
+      />
     </div>
   );
 }
