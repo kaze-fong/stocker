@@ -4,14 +4,55 @@ import { useRef, useEffect, useState, useMemo, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import { useGeminiSurveillance } from "@/hooks/useGeminiSurveillance";
 import { useFaceRecognition, RecognizedPerson } from "@/hooks/useFaceRecognition";
-import { Square, Cctv, Activity, History, User, Sparkles } from "lucide-react";
+import { useMotionTracker } from "@/hooks/useMotionTracker";
+import {
+  SurveillanceOverlay,
+  MovementHighlight,
+  ActivePointer,
+  OffscreenDirection,
+} from "@/components/SurveillanceOverlay";
+import { Square, Activity, History, User, Sparkles, Mic, MicOff, Crosshair } from "lucide-react";
 import { collection, getDocs, updateDoc, doc, serverTimestamp, addDoc } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { normalizeLocationName, mergeLocationMap } from "@/lib/locations";
+import { NormalizedBox, normalizeBoxCandidate } from "@/lib/overlayGeometry";
+import {
+  captureVideoSnapshotBase64,
+  locateItemAndDestination,
+  locateSingleItem,
+} from "@/lib/geminiGrounding";
+
+type LastSeenItem = {
+  itemName: string;
+  location: string;
+  box: NormalizedBox;
+  centerX: number;
+  centerY: number;
+  seenAt: number;
+};
+
+const VALID_DIRECTIONS: OffscreenDirection[] = [
+  "down",
+  "up",
+  "left",
+  "right",
+  "down-left",
+  "down-right",
+  "up-left",
+  "up-right",
+];
+
+function parseDirection(raw: unknown): OffscreenDirection {
+  if (typeof raw === "string") {
+    const normalized = raw.trim().toLowerCase().replace(/\s+/g, "-") as OffscreenDirection;
+    if (VALID_DIRECTIONS.includes(normalized)) return normalized;
+  }
+  return "down";
+}
 
 type EventLogEntry = {
   timestamp: string;
-  kind: "info" | "person" | "movement" | "success" | "warning" | "error";
+  kind: "info" | "person" | "movement" | "pointer" | "success" | "warning" | "error";
   message?: string;
   personName?: string;
   itemName?: string;
@@ -62,14 +103,96 @@ export default function SurveillanceCameraMode() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const thoughtsEndRef = useRef<HTMLDivElement>(null);
+  const transcriptEndRef = useRef<HTMLDivElement>(null);
   const apiKey = process.env.NEXT_PUBLIC_GEMINI_API_KEY || "";
 
   const [eventLogs, setEventLogs] = useState<EventLogEntry[]>([]);
+  const [highlights, setHighlights] = useState<MovementHighlight[]>([]);
+  const [activePointer, setActivePointer] = useState<ActivePointer | null>(null);
   const [currentTime, setCurrentTime] = useState("");
   const [inventoryNames, setInventoryNames] = useState<string[] | null>(null);
-  const { modelsReady, persons, activePerson, detectFace } = useFaceRecognition();
+  const { modelsReady, persons, activePerson, faceBoxRef, detectFace, trackFaceBox } = useFaceRecognition();
   const activePersonRef = useRef<RecognizedPerson | null>(null);
+  const activePointerRef = useRef<ActivePointer | null>(null);
+  const lastSeenItemsRef = useRef<Map<string, LastSeenItem>>(new Map());
   const lastLoggedPersonKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    activePointerRef.current = activePointer;
+  }, [activePointer]);
+
+  const recordItemSpatialMemory = useCallback(
+    (itemName: string, location: string, box: NormalizedBox | null) => {
+      if (!box) return;
+      const key = itemName.trim().toLowerCase();
+      const [ymin, xmin, ymax, xmax] = box;
+      lastSeenItemsRef.current.set(key, {
+        itemName,
+        location,
+        box,
+        centerX: (xmin + xmax) / 2,
+        centerY: (ymin + ymax) / 2,
+        seenAt: Date.now(),
+      });
+    },
+    []
+  );
+
+  const findItemSpatialMemory = useCallback((queryName: string): LastSeenItem | null => {
+    const key = queryName.trim().toLowerCase();
+    const exact = lastSeenItemsRef.current.get(key);
+    if (exact) return exact;
+    for (const [k, val] of Array.from(lastSeenItemsRef.current.entries())) {
+      if (k.includes(key) || key.includes(k)) {
+        return val;
+      }
+    }
+    return null;
+  }, []);
+
+  const dismissPointer = useCallback((reason?: string) => {
+    setActivePointer((prev) => {
+      if (!prev || prev.dismissedAt) return prev;
+      return { ...prev, dismissedAt: Date.now() };
+    });
+    if (reason) {
+      addLog({ kind: "info", message: reason });
+    }
+    setTimeout(() => {
+      setActivePointer((prev) => (prev?.dismissedAt ? null : prev));
+    }, 380);
+  }, []);
+
+  const upsertHighlight = useCallback(
+    (
+      itemName: string,
+      toLocation: string,
+      itemBox: NormalizedBox | null,
+      locationBox: NormalizedBox | null
+    ) => {
+      if (!itemBox && !locationBox) return;
+      if (itemBox) {
+        recordItemSpatialMemory(itemName, toLocation, itemBox);
+      }
+      const now = Date.now();
+      const itemKey = itemName.trim().toLowerCase();
+      const next: MovementHighlight = {
+        id: `${itemKey}-${now}`,
+        itemKey,
+        itemName,
+        toLocation,
+        itemBox,
+        locationBox,
+        createdAt: now,
+        expiresAt: now + 5000,
+      };
+      setHighlights((prev) => [
+        ...prev.filter((h) => h.expiresAt > now && h.itemKey !== itemKey),
+        next,
+      ]);
+    },
+    [recordItemSpatialMemory]
+  );
 
   useEffect(() => {
     activePersonRef.current = activePerson;
@@ -111,6 +234,10 @@ You watch for objects being moved from one surface/location to another.
 When you witness a human moving an item from a source location to a destination location, identify the item, source, destination, and quantity automatically. 
 Look for physical labels on shelves, tables, or containers to identify the location names (e.g., "Shelf 1", "Container"). If there are no labels, use a descriptive name like "Table" or "Shelf".
 When you confidently see an item being moved, IMMEDIATELY call the \`move_item\` tool.
+When calling \`move_item\`, also include \`itemBox\` (tight bounding box of ONLY the moved item at its new resting position, excluding objects beneath it) and \`toLocationBox\` (bounding box of the visible destination label or surface area, e.g., "AREA 2") using normalized [ymin, xmin, ymax, xmax] integers on a 0-1000 scale.
+When the user asks where an item is (e.g., "Where is the rubik cube?", "Where did I put the 2DS?"), IMMEDIATELY call the \`point_to_item\` tool.
+- If the item is currently visible in the camera frame, set \`isVisible: true\` and provide its tight \`targetBox\` ([ymin, xmin, ymax, xmax] on a 0-1000 scale).
+- If the item is NOT visible in the current frame (for example, the camera tilted up to the user's face while the item is on the desk below), set \`isVisible: false\`, provide \`offscreenDirection\` ("down", "up", "left", "right", "down-left", "down-right", "up-left", or "up-right") based on previous frames, and include \`locationName\` (e.g., "Area 2") and approximate \`anchorX\` (0-1000).
 If an active person's name is provided in the prompt (e.g., "Active person in frame: feng"), always refer to them by that name instead of saying "the person" or "a person".
 If you see any movement, you can output a short text description of what you see.${knownItemsList}`;
   }, [inventoryNames]);
@@ -157,9 +284,58 @@ If you see any movement, you can output a short text description of what you see
               personName: {
                 type: "string",
                 description: "The name of the person moving the item, if known"
+              },
+              itemBox: {
+                type: "array",
+                items: { type: "integer" },
+                description: "Normalized [ymin, xmin, ymax, xmax] (0-1000) bounding box of the moved item at its destination"
+              },
+              toLocationBox: {
+                type: "array",
+                items: { type: "integer" },
+                description: "Normalized [ymin, xmin, ymax, xmax] (0-1000) bounding box of the destination location label or zone"
               }
             },
             required: ["itemName", "fromLocation", "toLocation", "quantity"]
+          }
+        },
+        {
+          name: "point_to_item",
+          description: "Display a visual pointing arrow on screen toward a specific item when the user asks where it is.",
+          parameters: {
+            type: "object",
+            properties: {
+              itemName: {
+                type: "string",
+                description: "The exact inventory item name the user is asking about"
+              },
+              isVisible: {
+                type: "boolean",
+                description: "True if the item is currently visible in the camera frame, false if off-screen"
+              },
+              targetBox: {
+                type: "array",
+                items: { type: "integer" },
+                description: "Tight [ymin, xmin, ymax, xmax] (0-1000) bounding box of the item when isVisible is true"
+              },
+              offscreenDirection: {
+                type: "string",
+                description: "Direction from current camera view toward where the item was last seen: down, up, left, right, down-left, down-right, up-left, or up-right"
+              },
+              anchorX: {
+                type: "integer",
+                description: "Optional 0-1000 horizontal edge hint (0=left, 500=center, 1000=right)"
+              },
+              anchorY: {
+                type: "integer",
+                description: "Optional 0-1000 vertical edge hint (0=top, 500=middle, 1000=bottom)"
+              },
+              locationName: {
+                type: "string",
+                description: "Last known location label of the item (e.g., Area 2)"
+              }
+            },
+            required: ["itemName", "isVisible"]
           }
         }
       ]
@@ -171,6 +347,19 @@ If you see any movement, you can output a short text description of what you see
       const { itemName, fromLocation: rawFrom, toLocation: rawTo, quantity } = toolCall.args;
       const fromLocation = normalizeLocationName(rawFrom || "");
       const toLocation = normalizeLocationName(rawTo || "");
+
+      // If the user just moved the item we were pointing at, dismiss the pointer
+      const currentPointer = activePointerRef.current;
+      if (
+        currentPointer &&
+        !currentPointer.dismissedAt &&
+        (currentPointer.itemKey === itemName.trim().toLowerCase() ||
+          currentPointer.itemKey.includes(itemName.trim().toLowerCase()) ||
+          itemName.trim().toLowerCase().includes(currentPointer.itemKey))
+      ) {
+        dismissPointer();
+      }
+
       addLog({
         kind: "movement",
         itemName,
@@ -178,6 +367,32 @@ If you see any movement, you can output a short text description of what you see
         fromLocation,
         toLocation,
       });
+
+      const directItemBox = normalizeBoxCandidate(toolCall.args.itemBox);
+      const directLocationBox = normalizeBoxCandidate(toolCall.args.toLocationBox);
+      if (directItemBox || directLocationBox) {
+        upsertHighlight(itemName, toLocation, directItemBox, directLocationBox);
+      }
+
+      if (!directItemBox || !directLocationBox) {
+        const snapshot = videoRef.current
+          ? captureVideoSnapshotBase64(videoRef.current)
+          : null;
+        if (snapshot && apiKey) {
+          locateItemAndDestination({
+            apiKey,
+            imageBase64: snapshot,
+            itemName,
+            toLocation,
+          }).then((grounded) => {
+            const finalItemBox = directItemBox || grounded.itemBox;
+            const finalLocationBox = directLocationBox || grounded.locationBox;
+            if (finalItemBox || finalLocationBox) {
+              upsertHighlight(itemName, toLocation, finalItemBox, finalLocationBox);
+            }
+          });
+        }
+      }
 
       try {
         const inventoryRef = collection(db, "inventory");
@@ -257,16 +472,285 @@ If you see any movement, you can output a short text description of what you see
         return { success: false, message: "Database error" };
       }
     }
-    return { success: false, message: "Unknown tool" };
-  }, []); // addLog isn't memoized properly, but we can safely omit it or rely on setEventLogs closure
 
-  const { isConnected, connect, disconnect, captureMedia, messages } = useGeminiSurveillance({
+    if (toolCall.name === "point_to_item") {
+      const rawItemName = String(toolCall.args.itemName || "Item").trim();
+      const isVisible = Boolean(toolCall.args.isVisible);
+      const rawLocation = toolCall.args.locationName
+        ? normalizeLocationName(String(toolCall.args.locationName))
+        : "";
+      const memory = findItemSpatialMemory(rawItemName);
+      const resolvedLocation = rawLocation || memory?.location || undefined;
+      const directBox = normalizeBoxCandidate(toolCall.args.targetBox);
+      const direction = parseDirection(toolCall.args.offscreenDirection);
+
+      const rawAnchorX = Number(toolCall.args.anchorX);
+      const rawAnchorY = Number(toolCall.args.anchorY);
+      const anchorX = Number.isFinite(rawAnchorX) && rawAnchorX >= 0 && rawAnchorX <= 1000
+        ? rawAnchorX
+        : memory
+          ? memory.centerX
+          : 500;
+      const anchorY = Number.isFinite(rawAnchorY) && rawAnchorY >= 0 && rawAnchorY <= 1000
+        ? rawAnchorY
+        : memory
+          ? memory.centerY
+          : 500;
+
+      const now = Date.now();
+      const pointerId = `${rawItemName.toLowerCase()}-${now}`;
+      const nextPointer: ActivePointer = {
+        id: pointerId,
+        itemKey: rawItemName.toLowerCase(),
+        itemName: memory?.itemName || rawItemName,
+        locationName: resolvedLocation,
+        isVisible: isVisible && Boolean(directBox),
+        targetBox: isVisible ? directBox : null,
+        offscreenDirection: direction,
+        anchorX,
+        anchorY,
+        createdAt: now,
+        visibleSince: isVisible && directBox ? now : null,
+      };
+      setActivePointer(nextPointer);
+
+      if (isVisible && directBox) {
+        recordItemSpatialMemory(nextPointer.itemName, resolvedLocation || "", directBox);
+      }
+
+      addLog({
+        kind: "pointer",
+        itemName: nextPointer.itemName,
+        toLocation: resolvedLocation,
+        message: isVisible
+          ? `Pointing to ${nextPointer.itemName}`
+          : `Pointing ${direction.replace("-", " ")} toward ${nextPointer.itemName}`,
+      });
+
+      // Only run immediate single-item grounding when Gemini Live believes the item IS visible
+      // (When isVisible is false, keep the off-screen directional arrow until re-tracking sees it enter frame)
+      if (isVisible) {
+        const snapshot = videoRef.current
+          ? captureVideoSnapshotBase64(videoRef.current)
+          : null;
+        if (snapshot && apiKey) {
+          locateSingleItem({
+            apiKey,
+            imageBase64: snapshot,
+            itemName: nextPointer.itemName,
+          }).then((res) => {
+            if (res.isVisible && res.itemBox) {
+              recordItemSpatialMemory(nextPointer.itemName, resolvedLocation || "", res.itemBox);
+              setActivePointer((prev) => {
+                if (!prev || prev.id !== pointerId || prev.dismissedAt) return prev;
+                const [ymin, xmin, ymax, xmax] = res.itemBox!;
+                return {
+                  ...prev,
+                  isVisible: true,
+                  targetBox: res.itemBox,
+                  anchorX: (xmin + xmax) / 2,
+                  anchorY: (ymin + ymax) / 2,
+                  visibleSince: prev.visibleSince ?? Date.now(),
+                };
+              });
+            } else {
+              // Vision check confirmed item is not actually in frame — switch cleanly to off-screen arrow
+              setActivePointer((prev) => {
+                if (!prev || prev.id !== pointerId || prev.dismissedAt) return prev;
+                return {
+                  ...prev,
+                  isVisible: false,
+                  targetBox: null,
+                };
+              });
+            }
+          });
+        }
+      }
+
+      return {
+        success: true,
+        message: `Visual pointer active for ${nextPointer.itemName} (no audio response needed).`,
+      };
+    }
+
+    return { success: false, message: "Unknown tool" };
+  }, [apiKey, upsertHighlight, dismissPointer, findItemSpatialMemory, recordItemSpatialMemory]);
+
+  const handleStatusChange = useCallback((message: string, kind: "info" | "warning" = "info") => {
+    addLog({ kind, message });
+  }, []);
+
+  const { isConnected, isMicEnabled, toggleMic, connect, disconnect, captureMedia, messages, userTranscripts } = useGeminiSurveillance({
     apiKey,
     systemInstruction,
     tools,
     onToolCall,
+    onStatusChange: handleStatusChange,
     activePersonName: activePerson?.isNamed ? activePerson.label : null
   });
+
+  const { motionBoxRef } = useMotionTracker({
+    videoRef,
+    faceBoxRef,
+    enabled: true,
+  });
+
+  // Continuous live re-tracking while camera moves + Gemini touch/pickup dismissal
+  useEffect(() => {
+    if (!activePointer || activePointer.dismissedAt || !apiKey) return;
+
+    let cancelled = false;
+    let inFlight = false;
+    const pointerId = activePointer.id;
+    const targetName = activePointer.itemName;
+    const targetLocation = activePointer.locationName || "";
+
+    const retrackInterval = setInterval(async () => {
+      if (cancelled || inFlight) return;
+      const current = activePointerRef.current;
+      if (!current || current.id !== pointerId || current.dismissedAt) return;
+
+      // Safety timeout after 60 seconds
+      if (Date.now() - current.createdAt > 60000) {
+        dismissPointer();
+        return;
+      }
+
+      const video = videoRef.current;
+      if (!video) return;
+      const snapshot = captureVideoSnapshotBase64(video, 720);
+      if (!snapshot) return;
+
+      inFlight = true;
+      try {
+        const result = await locateSingleItem({
+          apiKey,
+          imageBase64: snapshot,
+          itemName: targetName,
+        });
+        if (cancelled) return;
+
+        const latest = activePointerRef.current;
+        if (!latest || latest.id !== pointerId || latest.dismissedAt) return;
+
+        const visibleDuration = latest.visibleSince ? Date.now() - latest.visibleSince : 0;
+        if (result.isTouchedOrPickedUp && visibleDuration >= 800) {
+          dismissPointer(`Collected ${targetName}.`);
+          return;
+        }
+
+        if (result.isVisible && result.itemBox) {
+          recordItemSpatialMemory(targetName, targetLocation, result.itemBox);
+          const [ymin, xmin, ymax, xmax] = result.itemBox;
+          setActivePointer((prev) => {
+            if (!prev || prev.id !== pointerId || prev.dismissedAt) return prev;
+            return {
+              ...prev,
+              isVisible: true,
+              targetBox: result.itemBox,
+              anchorX: (xmin + xmax) / 2,
+              anchorY: (ymin + ymax) / 2,
+              visibleSince: prev.visibleSince ?? Date.now(),
+            };
+          });
+        } else if (latest.isVisible) {
+          // Item left the camera frame while panning — switch back to directional edge arrow
+          setActivePointer((prev) => {
+            if (!prev || prev.id !== pointerId || prev.dismissedAt) return prev;
+            return {
+              ...prev,
+              isVisible: false,
+              targetBox: null,
+            };
+          });
+        }
+      } finally {
+        inFlight = false;
+      }
+    }, 1300);
+
+    return () => {
+      cancelled = true;
+      clearInterval(retrackInterval);
+    };
+  }, [activePointer?.id, activePointer?.dismissedAt, apiKey, dismissPointer, recordItemSpatialMemory]);
+
+  // Fast client-side touch detection: if user's hand motion overlaps the pointed item for ~350ms, dismiss immediately
+  useEffect(() => {
+    if (!activePointer || activePointer.dismissedAt) return;
+
+    let overlapStartMs: number | null = null;
+    const checkInterval = setInterval(() => {
+      const current = activePointerRef.current;
+      const video = videoRef.current;
+      const motion = motionBoxRef.current;
+
+      if (
+        !current ||
+        current.dismissedAt ||
+        !current.isVisible ||
+        !current.targetBox ||
+        !current.visibleSince ||
+        !video ||
+        video.videoWidth === 0 ||
+        video.videoHeight === 0
+      ) {
+        overlapStartMs = null;
+        return;
+      }
+
+      const now = Date.now();
+      // Grace period after lock-on so initial camera tilt doesn't dismiss immediately
+      if (now - current.visibleSince < 1100) {
+        overlapStartMs = null;
+        return;
+      }
+
+      if (!motion || now - motion.updatedAt > 400) {
+        overlapStartMs = null;
+        return;
+      }
+
+      const [ymin, xmin, ymax, xmax] = current.targetBox;
+      const tx1 = (xmin / 1000) * video.videoWidth;
+      const ty1 = (ymin / 1000) * video.videoHeight;
+      const tx2 = (xmax / 1000) * video.videoWidth;
+      const ty2 = (ymax / 1000) * video.videoHeight;
+      const targetArea = Math.max(1, (tx2 - tx1) * (ty2 - ty1));
+
+      const ix1 = Math.max(tx1, motion.x);
+      const iy1 = Math.max(ty1, motion.y);
+      const ix2 = Math.min(tx2, motion.x + motion.width);
+      const iy2 = Math.min(ty2, motion.y + motion.height);
+      const interArea = Math.max(0, ix2 - ix1) * Math.max(0, iy2 - iy1);
+      const overlapRatio = interArea / targetArea;
+
+      if (overlapRatio >= 0.25) {
+        if (overlapStartMs === null) {
+          overlapStartMs = now;
+        } else if (now - overlapStartMs >= 350) {
+          overlapStartMs = null;
+          dismissPointer(`Touched ${current.itemName}.`);
+        }
+      } else {
+        overlapStartMs = null;
+      }
+    }, 100);
+
+    return () => clearInterval(checkInterval);
+  }, [activePointer?.id, activePointer?.dismissedAt, motionBoxRef, dismissPointer]);
+
+  useEffect(() => {
+    const prune = setInterval(() => {
+      const now = Date.now();
+      setHighlights((prev) => {
+        const active = prev.filter((h) => h.expiresAt > now);
+        return active.length === prev.length ? prev : active;
+      });
+    }, 1000);
+    return () => clearInterval(prune);
+  }, []);
 
   useEffect(() => {
     if (messagesEndRef.current) {
@@ -279,6 +763,12 @@ If you see any movement, you can output a short text description of what you see
       thoughtsEndRef.current.scrollIntoView({ behavior: "smooth" });
     }
   }, [messages]);
+
+  useEffect(() => {
+    if (transcriptEndRef.current) {
+      transcriptEndRef.current.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [userTranscripts]);
 
   useEffect(() => {
     if (inventoryNames === null) return;
@@ -294,7 +784,7 @@ If you see any movement, you can output a short text description of what you see
   }, [isConnected, captureMedia]);
 
   useEffect(() => {
-    if (!isConnected || !modelsReady) return;
+    if (!modelsReady) return;
     const interval = setInterval(async () => {
       if (!videoRef.current) return;
       const result = await detectFace(videoRef.current);
@@ -315,7 +805,17 @@ If you see any movement, you can output a short text description of what you see
     }, 2000);
 
     return () => clearInterval(interval);
-  }, [isConnected, modelsReady, detectFace]);
+  }, [modelsReady, detectFace]);
+
+  useEffect(() => {
+    if (!modelsReady) return;
+    const interval = setInterval(() => {
+      if (!videoRef.current) return;
+      trackFaceBox(videoRef.current);
+    }, 200);
+
+    return () => clearInterval(interval);
+  }, [modelsReady, trackFaceBox]);
 
   return (
     <main className="relative min-h-screen w-full h-screen overflow-hidden text-green-500 bg-black font-mono">
@@ -331,27 +831,23 @@ If you see any movement, you can output a short text description of what you see
         <div className="absolute inset-0 pointer-events-none bg-[url('data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI0IiBoZWlnaHQ9IjQiPjxyZWN0IHdpZHRoPSI0IiBoZWlnaHQ9IjEiIGZpbGw9InJnYmEoMCwwLDAsMC4yKSIvPjwvc3ZnPg==')] opacity-30 mix-blend-overlay"></div>
       </div>
 
+      {/* Real-Time Tracking Overlay (Face Circle, 5s Item & Location Boxes, 3D Rose Pointer) */}
+      <SurveillanceOverlay
+        videoRef={videoRef}
+        faceBoxRef={faceBoxRef}
+        activePerson={activePerson}
+        highlights={highlights}
+        activePointer={activePointer}
+      />
+
       {/* UI Overlay */}
       <div className="relative z-10 h-full p-8 flex flex-col justify-between pointer-events-none">
 
         {/* Header Section */}
-        <div className="flex justify-between items-start pointer-events-auto">
-          <div className="flex items-center gap-4">
-            <div className="flex items-center gap-2 bg-black/60 p-3 rounded border border-green-500/30 shadow-[0_0_10px_rgba(34,197,94,0.2)]">
-              <Cctv className="w-6 h-6 text-green-500 animate-[pulse_2s_ease-in-out_infinite]" />
-              <div className="flex flex-col">
-                <span className="font-bold text-lg leading-none">CAM 01</span>
-                <span className="text-xs text-green-700">AI MOVEMENT TRACKING LOGIC </span>
-              </div>
-            </div>
-
-            <div className="bg-black/60 p-3 rounded border border-green-500/30 flex items-center gap-2 shadow-[0_0_10px_rgba(34,197,94,0.2)]">
-              <div className={`w-3 h-3 rounded-full ${isConnected ? 'bg-red-500 animate-[pulse_1s_ease-in-out_infinite]' : 'bg-neutral-600'}`}></div>
-              <span className="text-sm">{isConnected ? 'LIVE RECORDING' : 'OFFLINE'}</span>
-            </div>
-
-            <div className="bg-black/60 p-3 rounded border border-green-500/30 flex items-center gap-2 shadow-[0_0_10px_rgba(34,197,94,0.2)]">
-              <User className={`w-4 h-4 ${activePerson ? (activePerson.isNamed ? 'text-green-400' : 'text-amber-400') : 'text-neutral-500'}`} />
+        <div className="flex justify-between items-start gap-3 pointer-events-auto">
+          <div className="flex items-center flex-wrap gap-3">
+            <div className="bg-black/60 px-3.5 py-2.5 rounded border border-green-500/30 flex items-center gap-2 whitespace-nowrap shadow-[0_0_10px_rgba(34,197,94,0.2)]">
+              <User className={`w-4 h-4 shrink-0 ${activePerson ? (activePerson.isNamed ? 'text-green-400' : 'text-amber-400') : 'text-neutral-500'}`} />
               <span className={`text-sm ${activePerson ? (activePerson.isNamed ? 'text-green-400 font-bold' : 'text-amber-400') : 'text-neutral-400'}`}>
                 {activePerson
                   ? activePerson.label
@@ -360,11 +856,35 @@ If you see any movement, you can output a short text description of what you see
                     : 'LOADING FACE AI...'}
               </span>
             </div>
+
+            <button
+              onClick={toggleMic}
+              title={isMicEnabled ? "Mute microphone" : "Unmute microphone to ask where items are"}
+              className={`bg-black/60 px-3.5 py-2.5 rounded border flex items-center gap-2 whitespace-nowrap transition-colors shadow-[0_0_10px_rgba(34,197,94,0.2)] ${
+                isMicEnabled
+                  ? "border-rose-500/50 text-rose-300 hover:bg-rose-950/40"
+                  : "border-green-500/30 text-neutral-400 hover:bg-green-950/40"
+              }`}
+            >
+              {isMicEnabled ? <Mic className="w-4 h-4 shrink-0 text-rose-400 animate-pulse" /> : <MicOff className="w-4 h-4 shrink-0" />}
+              <span className="text-sm">{isMicEnabled ? "ASK VOICE ON" : "MIC MUTED"}</span>
+            </button>
+
+            {activePointer && !activePointer.dismissedAt && (
+              <button
+                onClick={() => dismissPointer()}
+                className="bg-rose-950/80 hover:bg-rose-900/80 text-rose-200 px-3.5 py-2.5 rounded border border-rose-500/60 flex items-center gap-2 text-xs font-bold whitespace-nowrap transition-colors shadow-[0_0_12px_rgba(244,63,94,0.35)]"
+              >
+                <Crosshair className="w-4 h-4 shrink-0 text-rose-400" />
+                <span>POINTING: {activePointer.itemName}</span>
+                <span className="opacity-70 ml-1">✕</span>
+              </button>
+            )}
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 shrink-0">
             {currentTime && (
-              <div className="hidden lg:block bg-black/60 px-4 py-2 rounded border border-green-500/30 font-bold tracking-widest text-base shadow-[0_0_10px_rgba(34,197,94,0.2)]">
+              <div className="hidden lg:block bg-black/60 px-4 py-2 rounded border border-green-500/30 font-bold tracking-widest text-base whitespace-nowrap shadow-[0_0_10px_rgba(34,197,94,0.2)]">
                 {currentTime}
               </div>
             )}
@@ -373,7 +893,7 @@ If you see any movement, you can output a short text description of what you see
                 disconnect();
                 router.push("/inventory");
               }}
-              className="bg-black/80 hover:bg-green-950 text-green-500 px-6 py-2 rounded font-bold flex items-center gap-2 border border-green-500/50 transition-colors shadow-[0_0_10px_rgba(34,197,94,0.2)]"
+              className="bg-black/80 hover:bg-green-950 text-green-500 px-6 py-2 rounded font-bold flex items-center gap-2 whitespace-nowrap border border-green-500/50 transition-colors shadow-[0_0_10px_rgba(34,197,94,0.2)]"
             >
               <Square className="w-4 h-4 fill-current" />
               ABORT
@@ -381,61 +901,133 @@ If you see any movement, you can output a short text description of what you see
           </div>
         </div>
 
+        {/* Top-Right User Question Transcript (between ABORT/Clock and Event Feed) */}
+        <div className="flex justify-end my-3 pointer-events-none">
+          <div className="pointer-events-auto w-full md:w-[24rem] max-h-[24vh] flex flex-col font-sans">
+            <h3 className="font-semibold text-neutral-200/85 mb-2 shrink-0 flex items-center justify-between px-1">
+              <span className="flex items-center gap-2 text-sm">
+                <Mic className={`w-4 h-4 ${isMicEnabled ? "text-rose-400" : "text-neutral-500"}`} />
+                <span>{activePerson?.isNamed ? `${activePerson.label} · Voice` : "Voice Transcript"}</span>
+              </span>
+              <span className="text-[11px] font-normal text-neutral-400 bg-neutral-800/70 px-2 py-0.5 rounded-full">
+                {isMicEnabled ? "Listening" : "Muted"}
+              </span>
+            </h3>
+
+            <div
+              className="flex flex-col gap-2 overflow-y-auto min-h-0 pl-2 pb-1 [&::-webkit-scrollbar]:hidden"
+              style={{
+                maskImage:
+                  userTranscripts.length > 1
+                    ? "linear-gradient(to bottom, rgba(0,0,0,0.2) 0%, rgba(0,0,0,1) 35%, rgba(0,0,0,1) 100%)"
+                    : undefined,
+                WebkitMaskImage:
+                  userTranscripts.length > 1
+                    ? "linear-gradient(to bottom, rgba(0,0,0,0.2) 0%, rgba(0,0,0,1) 35%, rgba(0,0,0,1) 100%)"
+                    : undefined,
+              }}
+            >
+              {userTranscripts.length === 0 ? (
+                <div className="px-3.5 py-2.5 rounded-2xl rounded-tr-sm text-xs bg-[#202c33]/55 backdrop-blur-md text-neutral-300/75 ml-auto border border-rose-500/25 italic">
+                  {isMicEnabled
+                    ? 'Ask a question, e.g. "Where is the rubik cube?"'
+                    : "Unmute mic to ask questions..."}
+                </div>
+              ) : (
+                userTranscripts.map((entry) => (
+                  <div
+                    key={entry.id}
+                    className="px-3.5 py-2.5 rounded-2xl rounded-tr-sm max-w-[95%] text-sm shadow-md flex flex-col bg-[#202c33]/75 backdrop-blur-md text-[#e9edef] ml-auto border border-rose-500/40"
+                  >
+                    <span className="text-[11px] font-bold mb-0.5 opacity-80 flex items-center justify-between gap-3 text-rose-300">
+                      <span>{activePerson?.isNamed ? activePerson.label : "You"}</span>
+                      <span className="text-neutral-400 font-normal">{entry.timestamp}</span>
+                    </span>
+                    <div className="whitespace-pre-wrap leading-relaxed">
+                      {renderHighlightedText(entry.text, knownPersonNames, inventoryNames || [])}
+                    </div>
+                  </div>
+                ))
+              )}
+              <div ref={transcriptEndRef} />
+            </div>
+          </div>
+        </div>
+
         {/* Bottom Panels: Gemini Live (Left) + Event Feed (Right) */}
         <div className="flex flex-col md:flex-row justify-between items-end gap-4 pointer-events-none">
           {/* Gemini Live Panel (Left, /live Chat Style) */}
-          <div className="pointer-events-auto w-full md:w-[28rem] max-h-[50vh] flex flex-col justify-end font-sans">
-            <h3 className="font-semibold text-neutral-200 mb-3 shrink-0 flex items-center justify-between px-1">
+          <div className="pointer-events-auto w-full md:w-[28rem] h-[48vh] flex flex-col justify-end font-sans">
+            <h3 className="font-semibold text-neutral-200/85 mb-2 shrink-0 flex items-center justify-between px-1">
               <span className="flex items-center gap-2">
                 <Sparkles className="w-4 h-4 text-blue-300" />
                 Gemini Live
               </span>
-              <span className="text-xs font-normal text-neutral-400 bg-neutral-800/80 px-2 py-1 rounded-full">
+              <span className="text-xs font-normal text-neutral-400 bg-neutral-800/70 px-2 py-1 rounded-full">
                 {messages.length} {messages.length === 1 ? "message" : "messages"}
               </span>
             </h3>
 
-            <div className="flex flex-col gap-3 overflow-y-auto min-h-0 pr-2 pb-1">
-              {messages.length === 0 ? (
-                <div className="flex flex-col items-center justify-center py-8 opacity-50 text-neutral-300 m-auto">
-                  <Sparkles className="w-7 h-7 mb-2 text-blue-300" />
-                  <p className="italic text-sm text-center">Observing live feed...</p>
-                </div>
-              ) : (
-                messages.map((msg, idx) => {
-                  const text = msg.replace(/^Gemini(?:\s*\(Thought\))?:\s*/, "");
-                  return (
-                    <div
-                      key={`msg-${idx}`}
-                      className="p-3.5 rounded-2xl max-w-[95%] text-sm shadow-md flex flex-col bg-[#202c33]/75 backdrop-blur-md text-[#e9edef] mr-auto rounded-tl-sm border border-[#2a3942]/80"
-                    >
-                      <span className="text-[11px] font-bold mb-1 opacity-75 text-blue-300">
-                        Gemini Live
-                      </span>
-                      <div className="whitespace-pre-wrap leading-relaxed">
-                        {renderHighlightedText(text, knownPersonNames, inventoryNames || [])}
+            <div
+              className="flex-1 min-h-0 flex flex-col justify-end"
+              style={{
+                maskImage:
+                  "linear-gradient(to bottom, rgba(0,0,0,0.12) 0%, rgba(0,0,0,0.45) 22%, rgba(0,0,0,1) 44%, rgba(0,0,0,1) 100%)",
+                WebkitMaskImage:
+                  "linear-gradient(to bottom, rgba(0,0,0,0.12) 0%, rgba(0,0,0,0.45) 22%, rgba(0,0,0,1) 44%, rgba(0,0,0,1) 100%)",
+              }}
+            >
+              <div className="flex flex-col gap-3 overflow-y-auto max-h-full pr-2 pb-1 [&::-webkit-scrollbar]:hidden">
+                {messages.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center py-8 opacity-50 text-neutral-300 m-auto">
+                    <Sparkles className="w-7 h-7 mb-2 text-blue-300" />
+                    <p className="italic text-sm text-center">Observing live feed...</p>
+                  </div>
+                ) : (
+                  messages.map((msg, idx) => {
+                    const text = msg.replace(/^Gemini(?:\s*\(Thought\))?:\s*/, "");
+                    return (
+                      <div
+                        key={`msg-${idx}`}
+                        className="p-3.5 rounded-2xl max-w-[95%] text-sm shadow-md flex flex-col bg-[#202c33]/75 backdrop-blur-md text-[#e9edef] mr-auto rounded-tl-sm border border-[#2a3942]/80"
+                      >
+                        <span className="text-[11px] font-bold mb-1 opacity-75 text-blue-300">
+                          Gemini Live
+                        </span>
+                        <div className="whitespace-pre-wrap leading-relaxed">
+                          {renderHighlightedText(text, knownPersonNames, inventoryNames || [])}
+                        </div>
                       </div>
-                    </div>
-                  );
-                })
-              )}
-              <div ref={thoughtsEndRef} />
+                    );
+                  })
+                )}
+                <div ref={thoughtsEndRef} />
+              </div>
             </div>
           </div>
 
           {/* Event Feed Panel (Right, /live Chat Style) */}
-          <div className="pointer-events-auto w-full md:w-[28rem] max-h-[50vh] flex flex-col justify-end font-sans">
-            <h3 className="font-semibold text-neutral-200 mb-3 shrink-0 flex items-center justify-between px-1">
+          <div className="pointer-events-auto w-full md:w-[28rem] h-[48vh] flex flex-col justify-end font-sans">
+            <h3 className="font-semibold text-neutral-200/85 mb-2 shrink-0 flex items-center justify-between px-1">
               <span className="flex items-center gap-2">
                 <Activity className="w-4 h-4 text-green-400" />
                 Event Feed
               </span>
-              <span className="text-xs font-normal text-neutral-400 bg-neutral-800/80 px-2 py-1 rounded-full">
+              <span className="text-xs font-normal text-neutral-400 bg-neutral-800/70 px-2 py-1 rounded-full">
                 {eventLogs.length} {eventLogs.length === 1 ? "event" : "events"}
               </span>
             </h3>
 
-            <div className="flex flex-col gap-3 overflow-y-auto min-h-0 pl-2 pb-1">
+            <div
+              className="flex-1 min-h-0 flex flex-col justify-end"
+              style={{
+                maskImage:
+                  "linear-gradient(to bottom, rgba(0,0,0,0.12) 0%, rgba(0,0,0,0.45) 22%, rgba(0,0,0,1) 44%, rgba(0,0,0,1) 100%)",
+                WebkitMaskImage:
+                  "linear-gradient(to bottom, rgba(0,0,0,0.12) 0%, rgba(0,0,0,0.45) 22%, rgba(0,0,0,1) 44%, rgba(0,0,0,1) 100%)",
+              }}
+            >
+              <div className="flex flex-col gap-3 overflow-y-auto max-h-full pl-2 pb-1 [&::-webkit-scrollbar]:hidden">
               {eventLogs.length === 0 ? (
                 <div className="flex flex-col items-center justify-center py-8 opacity-50 text-neutral-300 m-auto">
                   <History className="w-7 h-7 mb-2 text-green-400" />
@@ -450,16 +1042,20 @@ If you see any movement, you can output a short text description of what you see
                         ? "text-red-400"
                         : log.kind === "success"
                           ? "text-green-300"
-                          : log.kind === "person"
-                            ? "text-cyan-300"
-                            : "text-emerald-300";
+                          : log.kind === "pointer"
+                            ? "text-rose-300"
+                            : log.kind === "person"
+                              ? "text-cyan-300"
+                              : "text-emerald-300";
 
                   const borderColor =
                     log.kind === "warning"
                       ? "border-amber-500/40"
                       : log.kind === "error"
                         ? "border-red-500/40"
-                        : "border-[#2a3942]/80";
+                        : log.kind === "pointer"
+                          ? "border-rose-500/40"
+                          : "border-[#2a3942]/80";
 
                   return (
                     <div
@@ -472,13 +1068,15 @@ If you see any movement, you can output a short text description of what you see
                             ? "Face Recognition"
                             : log.kind === "movement"
                               ? "Movement Detected"
-                              : log.kind === "success"
-                                ? "Inventory Updated"
-                                : log.kind === "warning"
-                                  ? "Warning"
-                                  : log.kind === "error"
-                                    ? "Error"
-                                    : "System"}
+                              : log.kind === "pointer"
+                                ? "Pointing Active"
+                                : log.kind === "success"
+                                  ? "Inventory Updated"
+                                  : log.kind === "warning"
+                                    ? "Warning"
+                                    : log.kind === "error"
+                                      ? "Error"
+                                      : "System"}
                         </span>
                         <span className="text-neutral-400 font-normal">{log.timestamp}</span>
                       </span>
@@ -512,6 +1110,19 @@ If you see any movement, you can output a short text description of what you see
                             .
                           </span>
                         )}
+                        {log.kind === "pointer" && (
+                          <span>
+                            Pointing to{" "}
+                            <span className={CHIP_STYLES.item}>{log.itemName}</span>
+                            {log.toLocation && (
+                              <>
+                                {" "}at{" "}
+                                <span className={CHIP_STYLES.location}>{log.toLocation}</span>
+                              </>
+                            )}
+                            .
+                          </span>
+                        )}
                         {(log.kind === "info" || log.kind === "warning" || log.kind === "error") && (
                           <span>{log.message}</span>
                         )}
@@ -521,6 +1132,7 @@ If you see any movement, you can output a short text description of what you see
                 })
               )}
               <div ref={messagesEndRef} />
+              </div>
             </div>
           </div>
         </div>

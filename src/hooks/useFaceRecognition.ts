@@ -14,6 +14,14 @@ export type RecognizedPerson = {
   isNew?: boolean;
 };
 
+export type TrackedFaceBox = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  updatedAt: number;
+};
+
 type FaceApiModule = typeof import("@vladmandic/face-api");
 
 function cropFaceThumbnail(
@@ -44,7 +52,9 @@ export function useFaceRecognition() {
 
   const faceApiRef = useRef<FaceApiModule | null>(null);
   const personsRef = useRef<PersonRecord[]>([]);
+  const faceBoxRef = useRef<TrackedFaceBox | null>(null);
   const isDetectingRef = useRef(false);
+  const isTrackingBoxRef = useRef(false);
   const isSavingUnknownRef = useRef(false);
   const lastUnknownCreatedRef = useRef(0);
   const consecutiveUnknownRef = useRef(0);
@@ -117,6 +127,12 @@ export function useFaceRecognition() {
         if (!detection || !box || box.width < 60 || box.height < 60) {
           consecutiveUnknownRef.current = 0;
           if (
+            faceBoxRef.current &&
+            Date.now() - faceBoxRef.current.updatedAt > 900
+          ) {
+            faceBoxRef.current = null;
+          }
+          if (
             lastFaceDetectedAtRef.current > 0 &&
             Date.now() - lastFaceDetectedAtRef.current > 60000
           ) {
@@ -125,7 +141,15 @@ export function useFaceRecognition() {
           return null;
         }
 
-        lastFaceDetectedAtRef.current = Date.now();
+        const detectedAt = Date.now();
+        faceBoxRef.current = {
+          x: box.x,
+          y: box.y,
+          width: box.width,
+          height: box.height,
+          updatedAt: detectedAt,
+        };
+        lastFaceDetectedAtRef.current = detectedAt;
         const descriptor = Array.from(detection.descriptor);
         const match = findBestPersonMatch(descriptor, personsRef.current, 0.62);
 
@@ -190,10 +214,53 @@ export function useFaceRecognition() {
     [modelsReady]
   );
 
+  const trackFaceBox = useCallback(
+    async (video: HTMLVideoElement): Promise<TrackedFaceBox | null> => {
+      const faceapi = faceApiRef.current;
+      if (!faceapi || !modelsReady) return faceBoxRef.current;
+      if (video.readyState < 2 || video.videoWidth === 0) return faceBoxRef.current;
+      if (isDetectingRef.current || isTrackingBoxRef.current) return faceBoxRef.current;
+
+      isTrackingBoxRef.current = true;
+      try {
+        const options = new faceapi.SsdMobilenetv1Options({
+          minConfidence: 0.65,
+        });
+        const detection = await faceapi.detectSingleFace(video, options);
+        const box = detection?.box;
+        const now = Date.now();
+
+        if (!box || box.width < 50 || box.height < 50) {
+          if (faceBoxRef.current && now - faceBoxRef.current.updatedAt > 900) {
+            faceBoxRef.current = null;
+          }
+          return faceBoxRef.current;
+        }
+
+        const tracked: TrackedFaceBox = {
+          x: box.x,
+          y: box.y,
+          width: box.width,
+          height: box.height,
+          updatedAt: now,
+        };
+        faceBoxRef.current = tracked;
+        return tracked;
+      } catch {
+        return faceBoxRef.current;
+      } finally {
+        isTrackingBoxRef.current = false;
+      }
+    },
+    [modelsReady]
+  );
+
   return {
     modelsReady,
     persons,
     activePerson,
+    faceBoxRef,
     detectFace,
+    trackFaceBox,
   };
 }

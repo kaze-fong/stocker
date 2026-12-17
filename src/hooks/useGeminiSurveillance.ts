@@ -1,5 +1,11 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 
+export type UserTranscriptEntry = {
+  id: string;
+  text: string;
+  timestamp: string;
+};
+
 export type ToolCallData = {
   functionCall: {
     id: string;
@@ -11,28 +17,55 @@ export type ToolCallData = {
 type UseGeminiSurveillanceOptions = {
   apiKey: string;
   onToolCall?: (toolCall: ToolCallData["functionCall"]) => Promise<any>;
+  onStatusChange?: (message: string, kind?: "info" | "warning") => void;
   systemInstruction?: string;
   tools?: any[];
   activePersonName?: string | null;
 };
 
 const HOST = "generativelanguage.googleapis.com";
-const MODEL = "models/gemini-3.1-flash-live-preview";
-// const MODEL = "models/gemini-2.5-flash-native-audio-latest";
+const PRIMARY_MODEL = "models/gemini-4-live";
+const FALLBACK_MODEL = "models/gemini-3.1-flash-live-preview";
 // reference: https://ai.google.dev/api/live
 
-export function useGeminiSurveillance({ apiKey, onToolCall, systemInstruction, tools, activePersonName }: UseGeminiSurveillanceOptions) {
+export function useGeminiSurveillance({ apiKey, onToolCall, onStatusChange, systemInstruction, tools, activePersonName }: UseGeminiSurveillanceOptions) {
   const [isConnected, setIsConnected] = useState(false);
+  const [activeModel, setActiveModel] = useState<string>(PRIMARY_MODEL);
+  const [isMicEnabled, setIsMicEnabled] = useState(true);
   const [messages, setMessages] = useState<string[]>([]);
+  const [userTranscripts, setUserTranscripts] = useState<UserTranscriptEntry[]>([]);
   const websocketRef = useRef<WebSocket | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const audioProcessorRef = useRef<ScriptProcessorNode | null>(null);
   const videoIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  const reconnectTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const reconnectAttemptsRef = useRef(0);
   const isTurnInProgressRef = useRef(false);
   const isToolCallPendingRef = useRef(false);
   const lastTurnEndTimeRef = useRef(0);
+  const lastSpeechTimeRef = useRef(0);
+  const isMicEnabledRef = useRef(true);
   const thoughtTurnOpenRef = useRef(false);
+  const userUtteranceOpenRef = useRef(false);
+  const setupCompleteRef = useRef(false);
+  const hasTriedFallbackRef = useRef(false);
+  const intentionalCloseRef = useRef(false);
   const activePersonNameRef = useRef<string | null>(activePersonName ?? null);
+  const onStatusChangeRef = useRef(onStatusChange);
   const isMounted = useRef(true);
+
+  useEffect(() => {
+    isMicEnabledRef.current = isMicEnabled;
+  }, [isMicEnabled]);
+
+  const toggleMic = useCallback(() => {
+    setIsMicEnabled((prev) => !prev);
+  }, []);
+
+  useEffect(() => {
+    onStatusChangeRef.current = onStatusChange;
+  }, [onStatusChange]);
 
   useEffect(() => {
     activePersonNameRef.current = activePersonName ?? null;
@@ -45,10 +78,12 @@ export function useGeminiSurveillance({ apiKey, onToolCall, systemInstruction, t
     };
   }, []);
 
-  const connect = useCallback(async () => {
+  const connectWithModel = useCallback(async (modelName: string) => {
     if (websocketRef.current || !apiKey) return;
 
     try {
+      setupCompleteRef.current = false;
+      intentionalCloseRef.current = false;
       const uri = `wss://${HOST}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${apiKey}`;
       const ws = new WebSocket(uri);
       websocketRef.current = ws;
@@ -59,14 +94,16 @@ export function useGeminiSurveillance({ apiKey, onToolCall, systemInstruction, t
           return;
         }
         setIsConnected(true);
-        console.log("Surveillance connected to Gemini 3.1 Live");
+        setActiveModel(modelName);
+        console.log(`Surveillance connected to ${modelName}`);
 
         const setupMessage = {
           setup: {
-            model: MODEL,
+            model: modelName,
             generationConfig: {
               responseModalities: ["AUDIO"],
             },
+            inputAudioTranscription: {},
             systemInstruction: systemInstruction ? {
               parts: [{ text: systemInstruction }]
             } : undefined,
@@ -76,7 +113,7 @@ export function useGeminiSurveillance({ apiKey, onToolCall, systemInstruction, t
 
 
         ws.send(JSON.stringify(setupMessage));
-        console.log("Sent setup message (v1beta)");
+        console.log(`Sent setup message (v1beta, ${modelName})`);
       };
 
       ws.onmessage = async (event) => {
@@ -95,6 +132,8 @@ export function useGeminiSurveillance({ apiKey, onToolCall, systemInstruction, t
         console.log("Server Message:", data);
 
         if (data.setupComplete) {
+          setupCompleteRef.current = true;
+          reconnectAttemptsRef.current = 0;
           isTurnInProgressRef.current = true;
           ws.send(JSON.stringify({
             realtimeInput: {
@@ -103,7 +142,31 @@ export function useGeminiSurveillance({ apiKey, onToolCall, systemInstruction, t
           }));
         }
 
+        const inputTranscriptChunk =
+          data.serverContent?.inputTranscription?.text ||
+          data.inputTranscription?.text;
+
+        if (inputTranscriptChunk && typeof inputTranscriptChunk === 'string') {
+          const chunk = inputTranscriptChunk;
+          setUserTranscripts((prev) => {
+            const nowStr = new Date().toLocaleTimeString();
+            if (userUtteranceOpenRef.current && prev.length > 0) {
+              const last = prev[prev.length - 1];
+              return [
+                ...prev.slice(0, -1),
+                { ...last, text: last.text + chunk },
+              ];
+            }
+            userUtteranceOpenRef.current = true;
+            return [
+              ...prev.slice(-9),
+              { id: `u-${Date.now()}`, text: chunk.trimStart(), timestamp: nowStr },
+            ];
+          });
+        }
+
         if (data.serverContent?.modelTurn?.parts) {
+          userUtteranceOpenRef.current = false;
           isTurnInProgressRef.current = true;
           for (const part of data.serverContent.modelTurn.parts) {
             if (part.text) {
@@ -133,10 +196,12 @@ export function useGeminiSurveillance({ apiKey, onToolCall, systemInstruction, t
         if (data.serverContent?.turnComplete || data.serverContent?.interrupted) {
           isTurnInProgressRef.current = false;
           thoughtTurnOpenRef.current = false;
+          userUtteranceOpenRef.current = false;
           lastTurnEndTimeRef.current = Date.now();
         }
 
         if (data.toolCall?.functionCalls) {
+          userUtteranceOpenRef.current = false;
           isToolCallPendingRef.current = true;
           try {
             for (const call of data.toolCall.functionCalls) {
@@ -170,7 +235,7 @@ export function useGeminiSurveillance({ apiKey, onToolCall, systemInstruction, t
       };
 
       ws.onclose = (event) => {
-        console.log(`WebSocket closed with code: ${event.code}, reason: ${event.reason}`);
+        console.log(`WebSocket closed (${modelName}) with code: ${event.code}, reason: ${event.reason}`);
         if (websocketRef.current === ws) {
           websocketRef.current = null;
           setIsConnected(false);
@@ -182,6 +247,51 @@ export function useGeminiSurveillance({ apiKey, onToolCall, systemInstruction, t
           isToolCallPendingRef.current = false;
           thoughtTurnOpenRef.current = false;
           lastTurnEndTimeRef.current = 0;
+
+          if (!intentionalCloseRef.current && isMounted.current && event.code !== 1000) {
+            const reasonLower = (event.reason || "").toLowerCase();
+            const isHighDemandOrUnavailable =
+              event.code === 1011 ||
+              reasonLower.includes("high demand") ||
+              reasonLower.includes("overloaded") ||
+              reasonLower.includes("unavailable") ||
+              !setupCompleteRef.current;
+
+            if (
+              modelName === PRIMARY_MODEL &&
+              !hasTriedFallbackRef.current &&
+              isHighDemandOrUnavailable
+            ) {
+              hasTriedFallbackRef.current = true;
+              console.warn(
+                `${PRIMARY_MODEL} closed (${event.code}: ${event.reason || "unknown"}). Falling back to ${FALLBACK_MODEL}.`
+              );
+              onStatusChangeRef.current?.(
+                `gemini-4-live is busy (${event.code}). Switching to gemini-3.1-flash-live-preview...`,
+                "warning"
+              );
+              reconnectTimerRef.current = setTimeout(() => {
+                if (isMounted.current && !intentionalCloseRef.current) {
+                  connectWithModel(FALLBACK_MODEL);
+                }
+              }, 800);
+            } else if (reconnectAttemptsRef.current < 5) {
+              reconnectAttemptsRef.current += 1;
+              const delayMs = Math.min(8000, 1500 * reconnectAttemptsRef.current);
+              console.warn(
+                `Reconnecting ${modelName} in ${delayMs}ms (attempt ${reconnectAttemptsRef.current}/5)...`
+              );
+              onStatusChangeRef.current?.(
+                `Connection interrupted (${event.code}). Reconnecting (${reconnectAttemptsRef.current}/5)...`,
+                "warning"
+              );
+              reconnectTimerRef.current = setTimeout(() => {
+                if (isMounted.current && !intentionalCloseRef.current) {
+                  connectWithModel(modelName);
+                }
+              }, delayMs);
+            }
+          }
         }
       };
 
@@ -190,7 +300,25 @@ export function useGeminiSurveillance({ apiKey, onToolCall, systemInstruction, t
     }
   }, [apiKey, onToolCall, systemInstruction, tools]);
 
+  const connect = useCallback(async () => {
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    hasTriedFallbackRef.current = false;
+    reconnectAttemptsRef.current = 0;
+    await connectWithModel(PRIMARY_MODEL);
+  }, [connectWithModel]);
+
   const disconnect = useCallback(() => {
+    intentionalCloseRef.current = true;
+    setupCompleteRef.current = false;
+    hasTriedFallbackRef.current = false;
+    reconnectAttemptsRef.current = 0;
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
     if (websocketRef.current) {
       websocketRef.current.close();
       websocketRef.current = null;
@@ -198,6 +326,14 @@ export function useGeminiSurveillance({ apiKey, onToolCall, systemInstruction, t
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t: MediaStreamTrack) => t.stop());
       streamRef.current = null;
+    }
+    if (audioProcessorRef.current) {
+      audioProcessorRef.current.disconnect();
+      audioProcessorRef.current = null;
+    }
+    if (audioContextRef.current) {
+      audioContextRef.current.close().catch(() => {});
+      audioContextRef.current = null;
     }
     if (videoIntervalRef.current) {
       clearInterval(videoIntervalRef.current);
@@ -212,24 +348,112 @@ export function useGeminiSurveillance({ apiKey, onToolCall, systemInstruction, t
 
   const captureMedia = useCallback(async (videoElement: HTMLVideoElement) => {
     try {
-      console.log("Requesting camera access...");
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
+      const existingLiveTrack = streamRef.current
+        ?.getVideoTracks()
+        .find((t) => t.readyState === "live");
 
-      if (!isMounted.current) {
-        console.log("Component unmounted while waiting for camera. Aborting capture.");
-        stream.getTracks().forEach(t => t.stop());
-        return;
+      let stream = streamRef.current;
+      if (!stream || !existingLiveTrack) {
+        console.log("Requesting camera + microphone access...");
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+            video: true,
+          });
+        } catch (micErr) {
+          console.warn("Microphone unavailable, falling back to video-only:", micErr);
+          stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
+          setIsMicEnabled(false);
+        }
+
+        if (!isMounted.current) {
+          console.log("Component unmounted while waiting for camera. Aborting capture.");
+          stream.getTracks().forEach(t => t.stop());
+          return;
+        }
+
+        console.log("Media access granted, attaching to video element.");
+        if (streamRef.current) {
+          streamRef.current.getTracks().forEach((t: MediaStreamTrack) => t.stop());
+        }
+        streamRef.current = stream;
       }
 
-      console.log("Camera access granted, attaching to video element.");
-
-      if (streamRef.current) {
-        streamRef.current.getTracks().forEach((t: MediaStreamTrack) => t.stop());
+      if (videoElement.srcObject !== stream) {
+        videoElement.srcObject = stream;
       }
-      streamRef.current = stream;
-      videoElement.srcObject = stream;
 
       videoElement.play().catch(e => console.error("Error playing video:", e));
+
+      // Set up 16kHz PCM microphone streaming if an audio track is present (no audio playback)
+      const hasLiveAudioTrack = stream
+        .getAudioTracks()
+        .some((t) => t.readyState === "live");
+      if (hasLiveAudioTrack && !audioContextRef.current) {
+        try {
+          const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+          const audioCtx = new AudioCtx({ sampleRate: 16000 });
+          if (audioCtx.state === "suspended") {
+            await audioCtx.resume();
+          }
+          const source = audioCtx.createMediaStreamSource(stream);
+          const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+          const silentGain = audioCtx.createGain();
+          silentGain.gain.value = 0;
+
+          source.connect(processor);
+          processor.connect(silentGain);
+          silentGain.connect(audioCtx.destination);
+
+          processor.onaudioprocess = (e) => {
+            if (!isMicEnabledRef.current || isToolCallPendingRef.current) return;
+            const ws = websocketRef.current;
+            if (!ws || ws.readyState !== WebSocket.OPEN || !setupCompleteRef.current) return;
+
+            const float32Data = e.inputBuffer.getChannelData(0);
+            let sumSquares = 0;
+            const int16 = new Int16Array(float32Data.length);
+            for (let i = 0; i < float32Data.length; i++) {
+              const s = Math.max(-1, Math.min(1, float32Data[i]));
+              sumSquares += s * s;
+              int16[i] = s * 0x7fff;
+            }
+            const rms = Math.sqrt(sumSquares / float32Data.length);
+            if (rms > 0.018) {
+              lastSpeechTimeRef.current = Date.now();
+            }
+
+            const bytes = new Uint8Array(int16.buffer);
+            let binary = "";
+            for (let i = 0; i < bytes.byteLength; i++) {
+              binary += String.fromCharCode(bytes[i]);
+            }
+            const base64Audio = window.btoa(binary);
+
+            try {
+              ws.send(JSON.stringify({
+                realtimeInput: {
+                  audio: {
+                    mimeType: "audio/pcm;rate=16000",
+                    data: base64Audio,
+                  }
+                }
+              }));
+            } catch {
+              // Ignore transient send errors during reconnect
+            }
+          };
+
+          audioContextRef.current = audioCtx;
+          audioProcessorRef.current = processor;
+        } catch (audioErr) {
+          console.warn("Failed to initialize mic audio pipeline:", audioErr);
+        }
+      }
 
       const canvas = document.createElement('canvas');
       const ctx = canvas.getContext('2d');
@@ -272,12 +496,12 @@ export function useGeminiSurveillance({ apiKey, onToolCall, systemInstruction, t
               }
             }
           }));
-          // Without audio/VAD, Gemini Live buffers video until a turn is triggered.
-          // Only trigger a new check after the previous turn has completed + cooled down.
+          // Only trigger a passive movement check when no turn is in progress and user isn't actively speaking.
           if (
             !isTurnInProgressRef.current &&
             lastTurnEndTimeRef.current > 0 &&
-            Date.now() - lastTurnEndTimeRef.current >= 4000
+            Date.now() - lastTurnEndTimeRef.current >= 4000 &&
+            Date.now() - lastSpeechTimeRef.current >= 3000
           ) {
             isTurnInProgressRef.current = true;
             const personPrefix = activePersonNameRef.current
@@ -306,9 +530,13 @@ export function useGeminiSurveillance({ apiKey, onToolCall, systemInstruction, t
 
   return {
     isConnected,
+    activeModel,
+    isMicEnabled,
+    toggleMic,
     connect,
     disconnect,
     captureMedia,
-    messages
+    messages,
+    userTranscripts
   };
 }
