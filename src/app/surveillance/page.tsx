@@ -21,6 +21,11 @@ import {
   locateItemAndDestination,
   locateSingleItem,
 } from "@/lib/geminiGrounding";
+import {
+  buildStickerMaskAssets,
+  extractClientStickerMask,
+  StickerMaskAssets,
+} from "@/lib/stickerMask";
 
 type LastSeenItem = {
   itemName: string;
@@ -168,7 +173,9 @@ export default function SurveillanceCameraMode() {
       itemName: string,
       toLocation: string,
       itemBox: NormalizedBox | null,
-      locationBox: NormalizedBox | null
+      locationBox: NormalizedBox | null,
+      itemMask: StickerMaskAssets | null = null,
+      locationMask: StickerMaskAssets | null = null
     ) => {
       if (!itemBox && !locationBox) return;
       if (itemBox) {
@@ -183,6 +190,8 @@ export default function SurveillanceCameraMode() {
         toLocation,
         itemBox,
         locationBox,
+        itemMask,
+        locationMask,
         createdAt: now,
         expiresAt: now + 5000,
       };
@@ -370,28 +379,50 @@ If you see any movement, you can output a short text description of what you see
 
       const directItemBox = normalizeBoxCandidate(toolCall.args.itemBox);
       const directLocationBox = normalizeBoxCandidate(toolCall.args.toLocationBox);
-      if (directItemBox || directLocationBox) {
-        upsertHighlight(itemName, toLocation, directItemBox, directLocationBox);
-      }
 
-      if (!directItemBox || !directLocationBox) {
-        const snapshot = videoRef.current
-          ? captureVideoSnapshotBase64(videoRef.current)
-          : null;
-        if (snapshot && apiKey) {
-          locateItemAndDestination({
-            apiKey,
-            imageBase64: snapshot,
+      // Run native segmentation mask grounding so the real die-cut Sticker Lift appears cleanly (no square flash)
+      const snapshot = videoRef.current
+        ? captureVideoSnapshotBase64(videoRef.current, 768)
+        : null;
+      if (snapshot && apiKey) {
+        locateItemAndDestination({
+          apiKey,
+          imageBase64: snapshot,
+          itemName,
+          toLocation,
+        }).then(async (grounded) => {
+          const finalItemBox = grounded.itemBox || directItemBox;
+          const finalLocationBox = grounded.locationBox || directLocationBox;
+          if (!finalItemBox && !finalLocationBox) return;
+
+          const [geminiItemMask, geminiLocationMask] = await Promise.all([
+            grounded.itemMask ? buildStickerMaskAssets(grounded.itemMask) : Promise.resolve(null),
+            grounded.locationMask ? buildStickerMaskAssets(grounded.locationMask) : Promise.resolve(null),
+          ]);
+
+          // Instant client-side edge-aware cutout fallback whenever Gemini doesn't return a PNG mask
+          const itemMaskAssets =
+            geminiItemMask ||
+            (finalItemBox && videoRef.current
+              ? extractClientStickerMask(videoRef.current, finalItemBox)
+              : null);
+          const locationMaskAssets =
+            geminiLocationMask ||
+            (finalLocationBox && videoRef.current
+              ? extractClientStickerMask(videoRef.current, finalLocationBox)
+              : null);
+
+          upsertHighlight(
             itemName,
             toLocation,
-          }).then((grounded) => {
-            const finalItemBox = directItemBox || grounded.itemBox;
-            const finalLocationBox = directLocationBox || grounded.locationBox;
-            if (finalItemBox || finalLocationBox) {
-              upsertHighlight(itemName, toLocation, finalItemBox, finalLocationBox);
-            }
-          });
-        }
+            finalItemBox,
+            finalLocationBox,
+            itemMaskAssets,
+            locationMaskAssets
+          );
+        });
+      } else if (directItemBox || directLocationBox) {
+        upsertHighlight(itemName, toLocation, directItemBox, directLocationBox);
       }
 
       try {

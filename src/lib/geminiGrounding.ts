@@ -25,6 +25,8 @@ async function generateGroundingContent(
 export type GroundingResult = {
   itemBox: NormalizedBox | null;
   locationBox: NormalizedBox | null;
+  itemMask?: string | null;
+  locationMask?: string | null;
 };
 
 export type SingleItemGroundingResult = {
@@ -54,6 +56,29 @@ export function captureVideoSnapshotBase64(
   return dataUrl.split(",")[1] || null;
 }
 
+function parseJsonArrayFromText(rawText: string): Array<Record<string, unknown>> | null {
+  const cleaned = rawText
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  try {
+    const parsed = JSON.parse(cleaned);
+    if (Array.isArray(parsed)) return parsed;
+  } catch {
+    const start = cleaned.indexOf("[");
+    const end = cleaned.lastIndexOf("]");
+    if (start !== -1 && end > start) {
+      try {
+        const parsed = JSON.parse(cleaned.slice(start, end + 1));
+        if (Array.isArray(parsed)) return parsed;
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
 export async function locateItemAndDestination({
   apiKey,
   imageBase64,
@@ -66,11 +91,113 @@ export async function locateItemAndDestination({
   toLocation: string;
 }): Promise<GroundingResult> {
   if (!apiKey || !imageBase64) {
-    return { itemBox: null, locationBox: null };
+    return { itemBox: null, locationBox: null, itemMask: null, locationMask: null };
   }
 
+  const ai = new GoogleGenAI({ apiKey });
+
+  // 1. Try native Gemini 2.5 Flash pixel-level segmentation masks first (for real die-cut Sticker Lift!)
   try {
-    const ai = new GoogleGenAI({ apiKey });
+    const segPrompt = `Give the segmentation masks for the ${itemName} and the ${toLocation} label.
+Output a JSON list of segmentation masks where each entry contains the 2D bounding box in the key "box_2d", the segmentation mask in key "mask", and the text label in the key "label". Use descriptive labels.`;
+
+    const segResponse = await ai.models.generateContent({
+      model: "gemini-2.5-flash",
+      contents: [
+        {
+          role: "user",
+          parts: [
+            {
+              inlineData: {
+                mimeType: "image/jpeg",
+                data: imageBase64,
+              },
+            },
+            { text: segPrompt },
+          ],
+        },
+      ],
+      config: {
+        thinkingConfig: { thinkingBudget: 0 },
+        temperature: 0.1,
+      },
+    });
+
+    const segText = segResponse.text;
+    if (segText) {
+      const entries = parseJsonArrayFromText(segText);
+      if (entries && entries.length > 0) {
+        let itemBox: NormalizedBox | null = null;
+        let itemMask: string | null = null;
+        let locationBox: NormalizedBox | null = null;
+        let locationMask: string | null = null;
+
+        const locTokens = toLocation
+          .toLowerCase()
+          .split(/\s+/)
+          .filter((t) => t.length >= 2);
+        const itemTokens = itemName
+          .toLowerCase()
+          .split(/\s+/)
+          .filter((t) => t.length >= 3);
+
+        const isLocationLabel = (label: string) =>
+          /\b(area|shelf|zone|bin|table|label|tag|paper|sign|card|text)\b/i.test(label) ||
+          (locTokens.length > 0 && locTokens.every((t) => label.includes(t)));
+
+        const isItemLabel = (label: string) =>
+          label === "item" ||
+          /\b(cube|rubik|console|handheld|nintendo|2ds|3ds|chips|crisps|can|bottle|box|tool)\b/i.test(label) ||
+          itemTokens.some((t) => label.includes(t));
+
+        for (const entry of entries) {
+          const label = String(entry.label || "").trim().toLowerCase();
+          const box = normalizeBoxCandidate(entry.box_2d);
+          const mask = typeof entry.mask === "string" && entry.mask.length > 32 ? entry.mask : null;
+
+          if (!box) continue;
+
+          if (isLocationLabel(label) && !locationBox) {
+            locationBox = box;
+            locationMask = mask;
+          } else if (isItemLabel(label) && !itemBox) {
+            itemBox = box;
+            itemMask = mask;
+          }
+        }
+
+        // Second pass: if any masked entry went unmatched, assign to whichever slot is still open
+        for (const entry of entries) {
+          const box = normalizeBoxCandidate(entry.box_2d);
+          const mask = typeof entry.mask === "string" && entry.mask.length > 32 ? entry.mask : null;
+          if (!box || !mask) continue;
+          if (!itemBox && box !== locationBox) {
+            itemBox = box;
+            itemMask = mask;
+          } else if (!locationBox && box !== itemBox) {
+            locationBox = box;
+            locationMask = mask;
+          }
+        }
+
+        console.log("Segmentation result:", {
+          count: entries.length,
+          labels: entries.map((e) => e.label),
+          hasItemMask: Boolean(itemMask),
+          hasLocationMask: Boolean(locationMask),
+        });
+
+        if (itemBox || locationBox) {
+          return { itemBox, locationBox, itemMask, locationMask };
+        }
+      }
+    }
+  } catch (segErr) {
+    console.warn("Segmentation mask grounding unavailable, falling back to box grounding:", segErr);
+  }
+
+  // 2. Fallback: fast box-only grounding with Gemini 3.5 Flash-Lite
+  try {
     const prompt = `Locate two things in this surveillance camera frame and return their tight 2D bounding boxes as [ymin, xmin, ymax, xmax] integers normalized to 0-1000:
 1. itemBox: ONLY the physical item "${itemName}" itself at its current resting position. If it is sitting on top of or next to another object (e.g., a handheld console or box), exclude the other object and tightly bound ONLY "${itemName}".
 2. locationBox: The visible destination label or surface zone for "${toLocation}" (prefer the printed/handwritten label text like "${toLocation.toUpperCase()}" if visible, otherwise the zone surface).
@@ -116,16 +243,18 @@ Return null for either field if not clearly visible in the frame.`;
     });
 
     const rawText = response.text;
-    if (!rawText) return { itemBox: null, locationBox: null };
+    if (!rawText) return { itemBox: null, locationBox: null, itemMask: null, locationMask: null };
 
     const parsed = JSON.parse(rawText);
     return {
       itemBox: normalizeBoxCandidate(parsed.itemBox),
       locationBox: normalizeBoxCandidate(parsed.locationBox),
+      itemMask: null,
+      locationMask: null,
     };
   } catch (err) {
     console.warn("Gemini spatial grounding fallback failed:", err);
-    return { itemBox: null, locationBox: null };
+    return { itemBox: null, locationBox: null, itemMask: null, locationMask: null };
   }
 }
 

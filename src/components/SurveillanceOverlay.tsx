@@ -10,6 +10,7 @@ import {
   mapVideoBoxToCanvas,
 } from "@/lib/overlayGeometry";
 import { RecognizedPerson, TrackedFaceBox } from "@/hooks/useFaceRecognition";
+import { StickerMaskAssets } from "@/lib/stickerMask";
 
 export type OffscreenDirection =
   | "down"
@@ -43,6 +44,8 @@ export type MovementHighlight = {
   toLocation: string;
   itemBox: NormalizedBox | null;
   locationBox: NormalizedBox | null;
+  itemMask?: StickerMaskAssets | null;
+  locationMask?: StickerMaskAssets | null;
   createdAt: number;
   expiresAt: number;
 };
@@ -127,133 +130,336 @@ function drawPillLabel(
   ctx.restore();
 }
 
-function drawCornerBrackets(
+function drawSparkleStar(
   ctx: CanvasRenderingContext2D,
-  box: CanvasBox,
+  x: number,
+  y: number,
+  radius: number,
   color: string,
-  lineWidth: number
+  alpha: number
 ) {
-  const len = Math.max(12, Math.min(26, Math.min(box.width, box.height) * 0.25));
-  const { x, y, width: w, height: h } = box;
-
+  if (alpha <= 0.02 || radius <= 0.5) return;
   ctx.save();
-  ctx.strokeStyle = color;
-  ctx.lineWidth = lineWidth;
-  ctx.lineCap = "round";
-
-  // Top-left
+  ctx.globalAlpha = alpha;
+  ctx.translate(x, y);
   ctx.beginPath();
-  ctx.moveTo(x, y + len);
-  ctx.lineTo(x, y);
-  ctx.lineTo(x + len, y);
-  ctx.stroke();
-
-  // Top-right
-  ctx.beginPath();
-  ctx.moveTo(x + w - len, y);
-  ctx.lineTo(x + w, y);
-  ctx.lineTo(x + w, y + len);
-  ctx.stroke();
-
-  // Bottom-left
-  ctx.beginPath();
-  ctx.moveTo(x, y + h - len);
-  ctx.lineTo(x, y + h);
-  ctx.lineTo(x + len, y + h);
-  ctx.stroke();
-
-  // Bottom-right
-  ctx.beginPath();
-  ctx.moveTo(x + w - len, y + h);
-  ctx.lineTo(x + w, y + h);
-  ctx.lineTo(x + w, y + h - len);
-  ctx.stroke();
-
+  const inner = radius * 0.24;
+  for (let i = 0; i < 8; i++) {
+    const r = i % 2 === 0 ? radius : inner;
+    const angle = (i * Math.PI) / 4;
+    const px = Math.cos(angle) * r;
+    const py = Math.sin(angle) * r;
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 10;
+  ctx.fillStyle = "#ffffff";
+  ctx.fill();
   ctx.restore();
 }
 
-function drawHudBox(
+function drawStickerShimmer(
   ctx: CanvasRenderingContext2D,
   box: CanvasBox,
   canvasWidth: number,
   canvasHeight: number,
+  timeMs: number,
   opts: {
     color: string;
-    fillColor: string;
+    accentColor: string;
+    glowRgba: string;
     bgLabelColor: string;
-    label: string;
+    label?: string;
     alpha: number;
-    dashed?: boolean;
-    dashOffset?: number;
     progress?: number;
-    preferBottomLabel?: boolean;
+    phaseOffset?: number;
   }
 ) {
   const {
     color,
-    fillColor,
+    accentColor,
+    glowRgba,
     bgLabelColor,
     label,
     alpha,
-    dashed = false,
-    dashOffset = 0,
     progress,
-    preferBottomLabel = false,
+    phaseOffset = 0,
   } = opts;
+
+  const { x, y, width: w, height: h } = box;
+  const cornerRadius = Math.max(12, Math.min(26, Math.min(w, h) * 0.22));
+  const breathe = 0.5 + 0.5 * Math.sin(timeMs * 0.005 + phaseOffset);
+
+  // 1. Soft outer ambient bloom + subtle frosted tint
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  drawRoundedRect(ctx, x, y, w, h, cornerRadius);
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 18 + breathe * 12;
+  ctx.fillStyle = glowRgba;
+  ctx.fill();
+  ctx.shadowBlur = 0;
+
+  // 2. Clipped diagonal holographic/iridescent shimmer sweep across the sticker surface
+  ctx.save();
+  drawRoundedRect(ctx, x, y, w, h, cornerRadius);
+  ctx.clip();
+
+  // Gentle top-to-bottom glossy sheen
+  const surfaceGrad = ctx.createLinearGradient(x, y, x + w, y + h);
+  surfaceGrad.addColorStop(0, "rgba(255, 255, 255, 0.16)");
+  surfaceGrad.addColorStop(0.5, "rgba(255, 255, 255, 0.02)");
+  surfaceGrad.addColorStop(1, "rgba(255, 255, 255, 0.10)");
+  ctx.fillStyle = surfaceGrad;
+  ctx.fillRect(x, y, w, h);
+
+  // Sweeping diagonal light band (loops smoothly every ~1.65s)
+  const sweepCycle = ((timeMs + phaseOffset * 400) % 1650) / 1650;
+  const diagSpan = w + h;
+  const sweepPos = -0.35 + sweepCycle * 1.7;
+  const cx = x + sweepPos * w;
+  const cy = y + sweepPos * h;
+  const bandHalf = Math.max(38, diagSpan * 0.18);
+
+  const shimmerGrad = ctx.createLinearGradient(
+    cx - bandHalf,
+    cy - bandHalf * 0.7,
+    cx + bandHalf,
+    cy + bandHalf * 0.7
+  );
+  shimmerGrad.addColorStop(0, "rgba(255, 255, 255, 0)");
+  shimmerGrad.addColorStop(0.32, glowRgba);
+  shimmerGrad.addColorStop(0.5, "rgba(255, 255, 255, 0.58)");
+  shimmerGrad.addColorStop(0.68, glowRgba);
+  shimmerGrad.addColorStop(1, "rgba(255, 255, 255, 0)");
+
+  ctx.fillStyle = shimmerGrad;
+  ctx.fillRect(x, y, w, h);
+  ctx.restore();
+
+  // 3. Glossy sticker rim light (animated rotating gradient border)
+  const rimAngle = timeMs * 0.0024 + phaseOffset;
+  const rx = Math.cos(rimAngle) * (w * 0.65);
+  const ry = Math.sin(rimAngle) * (h * 0.65);
+  const rimGrad = ctx.createLinearGradient(
+    x + w / 2 - rx,
+    y + h / 2 - ry,
+    x + w / 2 + rx,
+    y + h / 2 + ry
+  );
+  rimGrad.addColorStop(0, color);
+  rimGrad.addColorStop(0.35, "#ffffff");
+  rimGrad.addColorStop(0.65, accentColor);
+  rimGrad.addColorStop(1, color);
+
+  drawRoundedRect(ctx, x, y, w, h, cornerRadius);
+  ctx.lineWidth = 2.6;
+  ctx.strokeStyle = rimGrad;
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 14;
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+
+  // Inner subtle white sticker highlight line
+  if (w > 24 && h > 24) {
+    drawRoundedRect(ctx, x + 2, y + 2, w - 4, h - 4, Math.max(8, cornerRadius - 2));
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.35)";
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // 4. Twinkling 4-point sticker sparkles along the contour
+  const sparkles: [number, number, number][] = [
+    [x + w * 0.14, y + h * 0.08, 0.0],
+    [x + w * 0.88, y + h * 0.22, 2.1],
+    [x + w * 0.78, y + h * 0.88, 4.2],
+  ];
+  for (const [sx, sy, sp] of sparkles) {
+    const twinkle = Math.pow(0.5 + 0.5 * Math.sin(timeMs * 0.0065 + sp + phaseOffset), 3);
+    drawSparkleStar(ctx, sx, sy, 4 + twinkle * 6, color, alpha * (0.25 + 0.75 * twinkle));
+  }
+
+  // 5. Floating semantic pill label (when provided)
+  if (label) {
+    const labelHeight = 24;
+    const gap = 8;
+    const spaceAbove = y;
+    const spaceBelow = canvasHeight - (y + h);
+
+    let labelY: number;
+    if (spaceAbove >= labelHeight + gap + 64) {
+      labelY = y - labelHeight - gap;
+    } else if (spaceBelow >= labelHeight + gap + 12) {
+      labelY = y + h + gap;
+    } else {
+      labelY = Math.max(12, y + 8);
+    }
+
+    drawPillLabel(
+      ctx,
+      label,
+      x,
+      labelY,
+      canvasWidth,
+      color,
+      bgLabelColor,
+      alpha,
+      progress
+    );
+  }
+}
+
+function drawMaskedStickerLift(
+  ctx: CanvasRenderingContext2D,
+  scratchCanvas: HTMLCanvasElement,
+  video: HTMLVideoElement,
+  normalizedBox: NormalizedBox,
+  canvasBox: CanvasBox,
+  maskAssets: StickerMaskAssets,
+  canvasWidth: number,
+  canvasHeight: number,
+  timeMs: number,
+  opts: {
+    color: string;
+    accentColor: string;
+    glowRgba: string;
+    bgLabelColor: string;
+    label?: string;
+    alpha: number;
+    progress?: number;
+    phaseOffset?: number;
+  }
+) {
+  const {
+    color,
+    accentColor,
+    glowRgba,
+    bgLabelColor,
+    label,
+    alpha,
+    progress,
+    phaseOffset = 0,
+  } = opts;
+
+  const { x, y, width: w, height: h } = canvasBox;
+  const sw = Math.max(16, Math.round(w));
+  const sh = Math.max(16, Math.round(h));
+  if (scratchCanvas.width !== sw || scratchCanvas.height !== sh) {
+    scratchCanvas.width = sw;
+    scratchCanvas.height = sh;
+  }
+  const sctx = scratchCanvas.getContext("2d");
+  if (!sctx) return;
+
+  const [ymin, xmin, ymax, xmax] = normalizedBox;
+  const vx = (xmin / 1000) * video.videoWidth;
+  const vy = (ymin / 1000) * video.videoHeight;
+  const vw = Math.max(1, ((xmax - xmin) / 1000) * video.videoWidth);
+  const vh = Math.max(1, ((ymax - ymin) / 1000) * video.videoHeight);
+
+  // 1:1 pixel-aligned silhouette (no double-edge scale offset)
+  const drawW = w;
+  const drawH = h;
+  const drawX = x;
+  const drawY = y;
+
+  // --- PASS 1: Full-color die-cut cropped object + holographic shimmer masked strictly to its silhouette ---
+  sctx.clearRect(0, 0, sw, sh);
+  sctx.globalCompositeOperation = "source-over";
+  sctx.drawImage(maskAssets.fillCanvas, 0, 0, sw, sh);
+
+  // Crop actual full-color live video pixels strictly inside the object's mask
+  sctx.globalCompositeOperation = "source-in";
+  sctx.drawImage(video, vx, vy, vw, vh, 0, 0, sw, sh);
+
+  // Diagonal holographic shimmer sweep strictly on top of the cropped item pixels
+  sctx.globalCompositeOperation = "source-atop";
+  const sweepCycle = ((timeMs + phaseOffset * 400) % 1500) / 1500;
+  const sweepPos = -0.35 + sweepCycle * 1.7;
+  const cx = sweepPos * sw;
+  const cy = sweepPos * sh;
+  const bandHalf = Math.max(32, (sw + sh) * 0.18);
+
+  const shimmerGrad = sctx.createLinearGradient(
+    cx - bandHalf,
+    cy - bandHalf * 0.7,
+    cx + bandHalf,
+    cy + bandHalf * 0.7
+  );
+  shimmerGrad.addColorStop(0, "rgba(255, 255, 255, 0)");
+  shimmerGrad.addColorStop(0.32, glowRgba);
+  shimmerGrad.addColorStop(0.5, "rgba(255, 255, 255, 0.72)");
+  shimmerGrad.addColorStop(0.68, glowRgba);
+  shimmerGrad.addColorStop(1, "rgba(255, 255, 255, 0)");
+  sctx.fillStyle = shimmerGrad;
+  sctx.fillRect(0, 0, sw, sh);
+
+  // Blit lifted full-color shimmering cutout onto main canvas
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.shadowColor = "rgba(0, 0, 0, 0.65)";
+  ctx.shadowBlur = 18;
+  ctx.shadowOffsetY = 6;
+  ctx.drawImage(scratchCanvas, drawX, drawY, drawW, drawH);
+  ctx.restore();
+
+  // --- PASS 2: Glowing animated die-cut sticker outline hugging the EXACT object contour ---
+  sctx.clearRect(0, 0, sw, sh);
+  sctx.globalCompositeOperation = "source-over";
+  sctx.drawImage(maskAssets.outlineCanvas, 0, 0, sw, sh);
+
+  sctx.globalCompositeOperation = "source-in";
+  const rimAngle = timeMs * 0.003 + phaseOffset;
+  const rx = Math.cos(rimAngle) * (sw * 0.65);
+  const ry = Math.sin(rimAngle) * (sh * 0.65);
+  const rimGrad = sctx.createLinearGradient(
+    sw / 2 - rx,
+    sh / 2 - ry,
+    sw / 2 + rx,
+    sh / 2 + ry
+  );
+  rimGrad.addColorStop(0, "#ffffff");
+  rimGrad.addColorStop(0.35, color);
+  rimGrad.addColorStop(0.65, "#ffffff");
+  rimGrad.addColorStop(1, accentColor);
+  sctx.fillStyle = rimGrad;
+  sctx.fillRect(0, 0, sw, sh);
 
   ctx.save();
   ctx.globalAlpha = alpha;
-
-  // Subtle translucent fill
-  drawRoundedRect(ctx, box.x, box.y, box.width, box.height, 8);
-  ctx.fillStyle = fillColor;
-  ctx.fill();
-
-  // Main outline
-  ctx.lineWidth = dashed ? 1.75 : 2;
-  ctx.strokeStyle = color;
   ctx.shadowColor = color;
-  ctx.shadowBlur = 10;
-  if (dashed) {
-    ctx.setLineDash([8, 6]);
-    ctx.lineDashOffset = dashOffset;
-  }
-  ctx.stroke();
-  ctx.setLineDash([]);
-  ctx.shadowBlur = 0;
-
-  // Crisp corner brackets
-  drawCornerBrackets(ctx, box, color, 3.25);
+  ctx.shadowBlur = 16;
+  ctx.drawImage(scratchCanvas, drawX, drawY, drawW, drawH);
   ctx.restore();
 
-  // Smart label placement: keep label visible even near bottom HUD / top header
-  const labelHeight = 24;
-  const gap = 8;
-  const spaceAbove = box.y;
-  const spaceBelow = canvasHeight - (box.y + box.height);
+  // Floating pill label cleanly above the lifted sticker
+  if (label) {
+    const labelHeight = 24;
+    const gap = 8;
+    const spaceAbove = drawY;
+    const spaceBelow = canvasHeight - (drawY + drawH);
+    const labelY =
+      spaceAbove >= labelHeight + gap + 64
+        ? drawY - labelHeight - gap
+        : spaceBelow >= labelHeight + gap + 12
+          ? drawY + drawH + gap
+          : Math.max(12, drawY + 8);
 
-  let labelY: number;
-  if (preferBottomLabel && spaceBelow >= labelHeight + gap + 12) {
-    labelY = box.y + box.height + gap;
-  } else if (spaceAbove >= labelHeight + gap + 64) {
-    labelY = box.y - labelHeight - gap;
-  } else if (spaceBelow >= labelHeight + gap + 12) {
-    labelY = box.y + box.height + gap;
-  } else {
-    labelY = Math.max(12, box.y + 8);
+    drawPillLabel(
+      ctx,
+      label,
+      drawX,
+      labelY,
+      canvasWidth,
+      color,
+      bgLabelColor,
+      alpha,
+      progress
+    );
   }
-
-  drawPillLabel(
-    ctx,
-    label,
-    box.x,
-    labelY,
-    canvasWidth,
-    color,
-    bgLabelColor,
-    alpha,
-    progress
-  );
 }
 
 function draw3DBlueChevrons(
@@ -445,6 +651,7 @@ export function SurveillanceOverlay({
     let smoothedPointerBox: CanvasBox | null = null;
     let smoothedArrowPos: { x: number; y: number } | null = null;
     let smoothedArrowAngle: number | null = null;
+    const scratchCanvas = document.createElement("canvas");
     let rafId = 0;
 
     const render = (timeMs: number) => {
@@ -565,15 +772,40 @@ export function SurveillanceOverlay({
             cssHeight
           );
           if (locCanvasBox) {
-            drawHudBox(ctx, locCanvasBox, cssWidth, cssHeight, {
-              color: "#fbbf24",
-              fillColor: "rgba(251, 191, 36, 0.12)",
-              bgLabelColor: "rgba(69, 26, 3, 0.88)",
-              label: h.toLocation,
-              alpha,
-              progress,
-              preferBottomLabel: false,
-            });
+            if (h.locationMask) {
+              drawMaskedStickerLift(
+                ctx,
+                scratchCanvas,
+                video,
+                h.locationBox,
+                locCanvasBox,
+                h.locationMask,
+                cssWidth,
+                cssHeight,
+                timeMs,
+                {
+                  color: "#fbbf24",
+                  accentColor: "#fde047",
+                  glowRgba: "rgba(251, 191, 36, 0.28)",
+                  bgLabelColor: "rgba(69, 26, 3, 0.88)",
+                  label: h.toLocation,
+                  alpha,
+                  progress,
+                  phaseOffset: 1.4,
+                }
+              );
+            } else {
+              drawStickerShimmer(ctx, locCanvasBox, cssWidth, cssHeight, timeMs, {
+                color: "#fbbf24",
+                accentColor: "#fde047",
+                glowRgba: "rgba(251, 191, 36, 0.16)",
+                bgLabelColor: "rgba(69, 26, 3, 0.88)",
+                label: h.toLocation,
+                alpha,
+                progress,
+                phaseOffset: 1.4,
+              });
+            }
           }
         }
 
@@ -586,15 +818,40 @@ export function SurveillanceOverlay({
             cssHeight
           );
           if (itemCanvasBox) {
-            drawHudBox(ctx, itemCanvasBox, cssWidth, cssHeight, {
-              color: "#c084fc",
-              fillColor: "rgba(192, 132, 252, 0.11)",
-              bgLabelColor: "rgba(59, 7, 100, 0.88)",
-              label: h.itemName,
-              alpha,
-              progress,
-              preferBottomLabel: false,
-            });
+            if (h.itemMask) {
+              drawMaskedStickerLift(
+                ctx,
+                scratchCanvas,
+                video,
+                h.itemBox,
+                itemCanvasBox,
+                h.itemMask,
+                cssWidth,
+                cssHeight,
+                timeMs,
+                {
+                  color: "#c084fc",
+                  accentColor: "#f0abfc",
+                  glowRgba: "rgba(192, 132, 252, 0.30)",
+                  bgLabelColor: "rgba(59, 7, 100, 0.88)",
+                  label: h.itemName,
+                  alpha,
+                  progress,
+                  phaseOffset: 0,
+                }
+              );
+            } else {
+              drawStickerShimmer(ctx, itemCanvasBox, cssWidth, cssHeight, timeMs, {
+                color: "#c084fc",
+                accentColor: "#f0abfc",
+                glowRgba: "rgba(192, 132, 252, 0.18)",
+                bgLabelColor: "rgba(59, 7, 100, 0.88)",
+                label: h.itemName,
+                alpha,
+                progress,
+                phaseOffset: 0,
+              });
+            }
           }
         }
       }
@@ -628,24 +885,15 @@ export function SurveillanceOverlay({
               ? lerpBox(smoothedPointerBox, mappedTarget, 0.35)
               : mappedTarget;
 
-            // Subtle Blue target highlight around the item
-            ctx.save();
-            ctx.globalAlpha = alpha * 0.9;
-            drawRoundedRect(
-              ctx,
-              smoothedPointerBox.x,
-              smoothedPointerBox.y,
-              smoothedPointerBox.width,
-              smoothedPointerBox.height,
-              8
-            );
-            ctx.fillStyle = "rgba(59, 130, 246, 0.12)";
-            ctx.fill();
-            ctx.lineWidth = 2;
-            ctx.strokeStyle = "#3b82f6";
-            ctx.stroke();
-            drawCornerBrackets(ctx, smoothedPointerBox, "#93c5fd", 3.5);
-            ctx.restore();
+            // Blue Sticker Shimmer around the pointed item
+            drawStickerShimmer(ctx, smoothedPointerBox, cssWidth, cssHeight, timeMs, {
+              color: "#60a5fa",
+              accentColor: "#bfdbfe",
+              glowRgba: "rgba(59, 130, 246, 0.18)",
+              bgLabelColor: "rgba(23, 37, 84, 0.92)",
+              alpha: alpha * 0.95,
+              phaseOffset: 2.6,
+            });
 
             // 360° Follow + Rotate: point from viewer perspective anchor directly into item center
             const chevronSize = 72;
