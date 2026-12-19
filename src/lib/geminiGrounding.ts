@@ -1,5 +1,26 @@
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { NormalizedBox, normalizeBoxCandidate } from "@/lib/overlayGeometry";
+
+const PRIMARY_GROUNDING_MODEL = "gemini-3.5-flash-lite";
+const FALLBACK_GROUNDING_MODEL = "gemini-3.1-flash-lite";
+
+async function generateGroundingContent(
+  ai: GoogleGenAI,
+  params: Omit<Parameters<GoogleGenAI["models"]["generateContent"]>[0], "model">
+) {
+  try {
+    return await ai.models.generateContent({
+      model: PRIMARY_GROUNDING_MODEL,
+      ...params,
+    });
+  } catch (err) {
+    console.warn(`${PRIMARY_GROUNDING_MODEL} failed, retrying with ${FALLBACK_GROUNDING_MODEL}:`, err);
+    return await ai.models.generateContent({
+      model: FALLBACK_GROUNDING_MODEL,
+      ...params,
+    });
+  }
+}
 
 export type GroundingResult = {
   itemBox: NormalizedBox | null;
@@ -55,8 +76,7 @@ export async function locateItemAndDestination({
 2. locationBox: The visible destination label or surface zone for "${toLocation}" (prefer the printed/handwritten label text like "${toLocation.toUpperCase()}" if visible, otherwise the zone surface).
 Return null for either field if not clearly visible in the frame.`;
 
-    const response = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
+    const response = await generateGroundingContent(ai, {
       contents: [
         {
           role: "user",
@@ -90,6 +110,7 @@ Return null for either field if not clearly visible in the frame.`;
             },
           },
         },
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
         temperature: 0.1,
       },
     });
@@ -131,8 +152,7 @@ CRITICAL RULES:
 - Only when isVisible is true, return itemBox as tight [ymin, xmin, ymax, xmax] integers (0-1000) around ONLY "${itemName}" (excluding objects beneath or beside it).
 - Set isTouchedOrPickedUp: true ONLY when isVisible is true AND a human hand/fingers are physically touching, grabbing, or holding "${itemName}".`;
 
-    const response = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
+    const response = await generateGroundingContent(ai, {
       contents: [
         {
           role: "user",
@@ -173,6 +193,7 @@ CRITICAL RULES:
           },
           required: ["isVisible", "confidence", "isTouchedOrPickedUp"],
         },
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
         temperature: 0.0,
       },
     });

@@ -237,7 +237,7 @@ When you confidently see an item being moved, IMMEDIATELY call the \`move_item\`
 When calling \`move_item\`, also include \`itemBox\` (tight bounding box of ONLY the moved item at its new resting position, excluding objects beneath it) and \`toLocationBox\` (bounding box of the visible destination label or surface area, e.g., "AREA 2") using normalized [ymin, xmin, ymax, xmax] integers on a 0-1000 scale.
 When the user asks where an item is (e.g., "Where is the rubik cube?", "Where did I put the 2DS?"), IMMEDIATELY call the \`point_to_item\` tool.
 - If the item is currently visible in the camera frame, set \`isVisible: true\` and provide its tight \`targetBox\` ([ymin, xmin, ymax, xmax] on a 0-1000 scale).
-- If the item is NOT visible in the current frame (for example, the camera tilted up to the user's face while the item is on the desk below), set \`isVisible: false\`, provide \`offscreenDirection\` ("down", "up", "left", "right", "down-left", "down-right", "up-left", or "up-right") based on previous frames, and include \`locationName\` (e.g., "Area 2") and approximate \`anchorX\` (0-1000).
+- If the item is NOT visible in the current frame (for example, the camera tilted up to the user's face while the item is on the desk below), set \`isVisible: false\`, provide \`offscreenDirection: "down"\` (remember: when looking at a person's face, items on the desk/Area 1/Area 2 are BELOW the camera, NEVER "up"!), and include \`locationName\` (e.g., "Area 2") and approximate \`anchorX\` (0-1000).
 If an active person's name is provided in the prompt (e.g., "Active person in frame: feng"), always refer to them by that name instead of saying "the person" or "a person".
 If you see any movement, you can output a short text description of what you see.${knownItemsList}`;
   }, [inventoryNames]);
@@ -482,7 +482,16 @@ If you see any movement, you can output a short text description of what you see
       const memory = findItemSpatialMemory(rawItemName);
       const resolvedLocation = rawLocation || memory?.location || undefined;
       const directBox = normalizeBoxCandidate(toolCall.args.targetBox);
-      const direction = parseDirection(toolCall.args.offscreenDirection);
+      let direction = parseDirection(toolCall.args.offscreenDirection);
+
+      // Guard: if a face is currently in frame (camera tilted up) and the item was last seen on the desk,
+      // never point "up" into the ceiling — the desk is below ("down").
+      const faceActive = Boolean(
+        faceBoxRef.current && Date.now() - faceBoxRef.current.updatedAt < 1200
+      );
+      if (faceActive && (direction === "up" || direction === "up-left" || direction === "up-right")) {
+        direction = "down";
+      }
 
       const rawAnchorX = Number(toolCall.args.anchorX);
       const rawAnchorY = Number(toolCall.args.anchorY);
@@ -528,10 +537,9 @@ If you see any movement, you can output a short text description of what you see
       });
 
       // Only run immediate single-item grounding when Gemini Live believes the item IS visible
-      // (When isVisible is false, keep the off-screen directional arrow until re-tracking sees it enter frame)
       if (isVisible) {
         const snapshot = videoRef.current
-          ? captureVideoSnapshotBase64(videoRef.current)
+          ? captureVideoSnapshotBase64(videoRef.current, 512)
           : null;
         if (snapshot && apiKey) {
           locateSingleItem({
@@ -619,7 +627,7 @@ If you see any movement, you can output a short text description of what you see
 
       const video = videoRef.current;
       if (!video) return;
-      const snapshot = captureVideoSnapshotBase64(video, 720);
+      const snapshot = captureVideoSnapshotBase64(video, 512);
       if (!snapshot) return;
 
       inFlight = true;
@@ -656,25 +664,29 @@ If you see any movement, you can output a short text description of what you see
           });
         } else if (latest.isVisible) {
           // Item left the camera frame while panning — switch back to directional edge arrow
+          const faceActive = Boolean(
+            faceBoxRef.current && Date.now() - faceBoxRef.current.updatedAt < 1200
+          );
           setActivePointer((prev) => {
             if (!prev || prev.id !== pointerId || prev.dismissedAt) return prev;
             return {
               ...prev,
               isVisible: false,
               targetBox: null,
+              offscreenDirection: faceActive ? "down" : prev.offscreenDirection,
             };
           });
         }
       } finally {
         inFlight = false;
       }
-    }, 1300);
+    }, 450);
 
     return () => {
       cancelled = true;
       clearInterval(retrackInterval);
     };
-  }, [activePointer?.id, activePointer?.dismissedAt, apiKey, dismissPointer, recordItemSpatialMemory]);
+  }, [activePointer?.id, activePointer?.dismissedAt, apiKey, dismissPointer, recordItemSpatialMemory, faceBoxRef]);
 
   // Fast client-side touch detection: if user's hand motion overlaps the pointed item for ~350ms, dismiss immediately
   useEffect(() => {
@@ -873,9 +885,9 @@ If you see any movement, you can output a short text description of what you see
             {activePointer && !activePointer.dismissedAt && (
               <button
                 onClick={() => dismissPointer()}
-                className="bg-rose-950/80 hover:bg-rose-900/80 text-rose-200 px-3.5 py-2.5 rounded border border-rose-500/60 flex items-center gap-2 text-xs font-bold whitespace-nowrap transition-colors shadow-[0_0_12px_rgba(244,63,94,0.35)]"
+                className="bg-blue-950/80 hover:bg-blue-900/80 text-blue-100 px-3.5 py-2.5 rounded border border-blue-500/60 flex items-center gap-2 text-xs font-bold whitespace-nowrap transition-colors shadow-[0_0_12px_rgba(59,130,246,0.35)]"
               >
-                <Crosshair className="w-4 h-4 shrink-0 text-rose-400" />
+                <Crosshair className="w-4 h-4 shrink-0 text-blue-400" />
                 <span>POINTING: {activePointer.itemName}</span>
                 <span className="opacity-70 ml-1">✕</span>
               </button>
@@ -1043,7 +1055,7 @@ If you see any movement, you can output a short text description of what you see
                         : log.kind === "success"
                           ? "text-green-300"
                           : log.kind === "pointer"
-                            ? "text-rose-300"
+                            ? "text-blue-300"
                             : log.kind === "person"
                               ? "text-cyan-300"
                               : "text-emerald-300";
@@ -1054,7 +1066,7 @@ If you see any movement, you can output a short text description of what you see
                       : log.kind === "error"
                         ? "border-red-500/40"
                         : log.kind === "pointer"
-                          ? "border-rose-500/40"
+                          ? "border-blue-500/40"
                           : "border-[#2a3942]/80";
 
                   return (

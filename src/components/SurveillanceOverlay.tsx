@@ -55,6 +55,13 @@ type SurveillanceOverlayProps = {
   activePointer: ActivePointer | null;
 };
 
+function lerpAngle(current: number, target: number, t: number): number {
+  let diff = target - current;
+  while (diff > Math.PI) diff -= Math.PI * 2;
+  while (diff < -Math.PI) diff += Math.PI * 2;
+  return current + diff * t;
+}
+
 function drawRoundedRect(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -249,7 +256,7 @@ function drawHudBox(
   );
 }
 
-function draw3DRoseChevrons(
+function draw3DBlueChevrons(
   ctx: CanvasRenderingContext2D,
   tipX: number,
   tipY: number,
@@ -270,7 +277,7 @@ function draw3DRoseChevrons(
     const scale = 0.8 + i * 0.1; // 0.80, 0.90, 1.00
     const xOffset = -(count - 1 - i) * spacing;
     const wave = 0.5 + 0.5 * Math.sin(timeMs * 0.0065 - i * 1.15);
-    const chevronAlpha = alpha * (0.62 + 0.38 * wave);
+    const chevronAlpha = alpha * (0.65 + 0.35 * wave);
 
     const halfH = size * 0.46 * scale;
     const armX = size * 0.32 * scale;
@@ -286,34 +293,34 @@ function draw3DRoseChevrons(
       [xOffset - armX, halfH],
     ];
 
-    // 3D extrusion vector (thick solid side walls)
-    const ex = -size * 0.14 * scale;
-    const ey = size * 0.07 * scale;
+    // 3D extrusion vector (thick solid Google Maps-style blue side walls)
+    const ex = -size * 0.15 * scale;
+    const ey = size * 0.075 * scale;
     const back: [number, number][] = front.map(([x, y]) => [x + ex, y + ey]);
 
     ctx.save();
     ctx.globalAlpha = chevronAlpha;
 
-    // Soft rose AR glow behind the 3D block
-    ctx.shadowColor = "#f43f5e";
+    // Soft blue AR glow behind the 3D block
+    ctx.shadowColor = "#3b82f6";
     ctx.shadowBlur = 12 + wave * 12;
 
     // 1. Extruded back silhouette
     ctx.beginPath();
     back.forEach(([x, y], idx) => (idx === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
     ctx.closePath();
-    ctx.fillStyle = "#9f1239";
+    ctx.fillStyle = "#1e3a8a";
     ctx.fill();
     ctx.shadowBlur = 0;
 
-    // 2. Side walls connecting front and back vertices (shaded for 3D depth)
+    // 2. Side walls connecting front and back vertices (shaded Google Maps blue for 3D depth)
     const sideColors = [
-      "#e11d48", // outer top slope
-      "#be123c", // top cap
-      "#9f1239", // inner top slope
-      "#be123c", // inner bottom slope
-      "#9f1239", // bottom cap
-      "#f43f5e", // outer bottom slope (lit edge)
+      "#2563eb", // outer top slope
+      "#1d4ed8", // top cap
+      "#1e40af", // inner top slope
+      "#1d4ed8", // inner bottom slope
+      "#1e3a8a", // bottom cap
+      "#3b82f6", // outer bottom slope (lit edge)
     ];
 
     for (let k = 0; k < front.length; k++) {
@@ -328,11 +335,11 @@ function draw3DRoseChevrons(
       ctx.fill();
     }
 
-    // 3. Crisp bright front face (Google Maps Live View white/rose-lit look)
+    // 3. Crisp pure-white front face (Google Maps Live View look)
     const grad = ctx.createLinearGradient(xOffset - armX - thickness, -halfH, xOffset, halfH);
-    grad.addColorStop(0, "#fff1f2");
-    grad.addColorStop(0.55, "#ffe4e6");
-    grad.addColorStop(1, "#fda4af");
+    grad.addColorStop(0, "#ffffff");
+    grad.addColorStop(0.6, "#f0f9ff");
+    grad.addColorStop(1, "#dbeafe");
 
     ctx.beginPath();
     front.forEach(([x, y], idx) => (idx === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
@@ -341,7 +348,7 @@ function draw3DRoseChevrons(
     ctx.fill();
 
     ctx.lineWidth = 1.6;
-    ctx.strokeStyle = "#f43f5e";
+    ctx.strokeStyle = "#2563eb";
     ctx.lineJoin = "round";
     ctx.stroke();
 
@@ -437,6 +444,7 @@ export function SurveillanceOverlay({
     let faceAlpha = 0;
     let smoothedPointerBox: CanvasBox | null = null;
     let smoothedArrowPos: { x: number; y: number } | null = null;
+    let smoothedArrowAngle: number | null = null;
     let rafId = 0;
 
     const render = (timeMs: number) => {
@@ -591,11 +599,12 @@ export function SurveillanceOverlay({
         }
       }
 
-      // 4. Active Solid Rose Pointing Arrow (In-Frame or Off-Screen)
+      // 4. Active 3D Rose Pointing Chevrons (360° Follow + Rotate In-Frame, or Off-Screen)
       const pointer = activePointerRef.current;
       if (!pointer) {
         smoothedPointerBox = null;
         smoothedArrowPos = null;
+        smoothedArrowAngle = null;
       } else {
         const fadeIn = Math.min(1, (now - pointer.createdAt) / 200);
         const fadeOut = pointer.dismissedAt
@@ -609,17 +618,17 @@ export function SurveillanceOverlay({
             ? `${pointer.itemName} · ${pointer.locationName}`
             : pointer.itemName;
 
-          const mappedTarget =
-            pointer.isVisible && pointer.targetBox
-              ? mapNormalizedBoxToCanvas(pointer.targetBox, vw, vh, cssWidth, cssHeight)
-              : null;
+          const liveBox = pointer.isVisible ? pointer.targetBox : null;
+          const mappedTarget = liveBox
+            ? mapNormalizedBoxToCanvas(liveBox, vw, vh, cssWidth, cssHeight)
+            : null;
 
           if (mappedTarget) {
             smoothedPointerBox = smoothedPointerBox
-              ? lerpBox(smoothedPointerBox, mappedTarget, 0.22)
+              ? lerpBox(smoothedPointerBox, mappedTarget, 0.35)
               : mappedTarget;
 
-            // Subtle Rose target highlight around the item
+            // Subtle Blue target highlight around the item
             ctx.save();
             ctx.globalAlpha = alpha * 0.9;
             drawRoundedRect(
@@ -630,51 +639,77 @@ export function SurveillanceOverlay({
               smoothedPointerBox.height,
               8
             );
-            ctx.fillStyle = "rgba(244, 63, 94, 0.10)";
+            ctx.fillStyle = "rgba(59, 130, 246, 0.12)";
             ctx.fill();
             ctx.lineWidth = 2;
-            ctx.strokeStyle = "#f43f5e";
+            ctx.strokeStyle = "#3b82f6";
             ctx.stroke();
-            drawCornerBrackets(ctx, smoothedPointerBox, "#fb7185", 3.5);
+            drawCornerBrackets(ctx, smoothedPointerBox, "#93c5fd", 3.5);
             ctx.restore();
 
-            // Place 3D AR Rose chevrons pointing straight at the item
+            // 360° Follow + Rotate: point from viewer perspective anchor directly into item center
             const chevronSize = 72;
             const stackLength = chevronSize * 1.25;
-            const hasRoomAbove = smoothedPointerBox.y > stackLength + 86;
-            const targetTipX = smoothedPointerBox.x + smoothedPointerBox.width / 2;
-            const targetTipY = hasRoomAbove
-              ? smoothedPointerBox.y - 10
-              : smoothedPointerBox.y + smoothedPointerBox.height + 10;
-            const angle = hasRoomAbove ? Math.PI / 2 : -Math.PI / 2;
+            const itemCX = smoothedPointerBox.x + smoothedPointerBox.width / 2;
+            const itemCY = smoothedPointerBox.y + smoothedPointerBox.height / 2;
+            const halfW = Math.max(24, smoothedPointerBox.width / 2);
+            const halfH = Math.max(24, smoothedPointerBox.height / 2);
+
+            // Anchor from lower-center when item has room below (e.g. lifted or mid-screen),
+            // or upper-center when item sits near the bottom edge so chevrons never clip off-screen.
+            const nearBottomEdge = itemCY > cssHeight * 0.74;
+            const originX = cssWidth * 0.5;
+            const originY = nearBottomEdge ? cssHeight * 0.16 : cssHeight * 0.92;
+
+            let dx = itemCX - originX;
+            let dy = itemCY - originY;
+            if (Math.hypot(dx, dy) < 20) {
+              dx = 0;
+              dy = nearBottomEdge ? 1 : -1;
+            }
+            const targetAngle = Math.atan2(dy, dx);
+
+            smoothedArrowAngle =
+              smoothedArrowAngle === null
+                ? targetAngle
+                : lerpAngle(smoothedArrowAngle, targetAngle, 0.28);
+
+            const cosA = Math.cos(smoothedArrowAngle);
+            const sinA = Math.sin(smoothedArrowAngle);
+            const radialDist =
+              1 / Math.max(Math.abs(cosA) / halfW, Math.abs(sinA) / halfH);
+
+            const rawTipX = itemCX - cosA * (radialDist + 14);
+            const rawTipY = itemCY - sinA * (radialDist + 14);
+            const targetTipX = Math.max(64, Math.min(cssWidth - 64, rawTipX));
+            const targetTipY = Math.max(88, Math.min(cssHeight - 52, rawTipY));
 
             smoothedArrowPos = smoothedArrowPos
               ? {
-                  x: lerp(smoothedArrowPos.x, targetTipX, 0.25),
-                  y: lerp(smoothedArrowPos.y, targetTipY, 0.25),
+                  x: lerp(smoothedArrowPos.x, targetTipX, 0.35),
+                  y: lerp(smoothedArrowPos.y, targetTipY, 0.35),
                 }
               : { x: targetTipX, y: targetTipY };
 
-            const tipX = smoothedArrowPos.x + Math.cos(angle) * bounce;
-            const tipY = smoothedArrowPos.y + Math.sin(angle) * bounce;
+            const tipX = smoothedArrowPos.x + cosA * bounce;
+            const tipY = smoothedArrowPos.y + sinA * bounce;
 
-            draw3DRoseChevrons(ctx, tipX, tipY, angle, chevronSize, timeMs, alpha);
+            draw3DBlueChevrons(ctx, tipX, tipY, smoothedArrowAngle, chevronSize, timeMs, alpha);
 
-            const labelY = hasRoomAbove
-              ? tipY - stackLength - 30
-              : tipY + stackLength + 10;
+            const tailX = tipX - cosA * (stackLength + 16);
+            const tailY = tipY - sinA * (stackLength + 16);
             drawPillLabel(
               ctx,
               labelText,
-              tipX - 80,
-              labelY,
+              tailX - 85,
+              Math.max(80, Math.min(cssHeight - 38, tailY - 12)),
               cssWidth,
-              "#fb7185",
-              "rgba(76, 5, 25, 0.92)",
+              "#60a5fa",
+              "rgba(23, 37, 84, 0.92)",
               alpha
             );
           } else {
-            // Off-screen 3D AR Rose chevrons anchored along the screen edge
+            // Off-screen 3D AR White & Blue chevrons anchored along the screen edge
             smoothedPointerBox = null;
             const chevronSize = 86;
             const stackLength = chevronSize * 1.25;
@@ -686,29 +721,36 @@ export function SurveillanceOverlay({
               cssHeight
             );
 
+            smoothedArrowAngle =
+              smoothedArrowAngle === null
+                ? geom.angle
+                : lerpAngle(smoothedArrowAngle, geom.angle, 0.35);
+
             smoothedArrowPos = smoothedArrowPos
               ? {
-                  x: lerp(smoothedArrowPos.x, geom.tipX, 0.2),
-                  y: lerp(smoothedArrowPos.y, geom.tipY, 0.2),
+                  x: lerp(smoothedArrowPos.x, geom.tipX, 0.45),
+                  y: lerp(smoothedArrowPos.y, geom.tipY, 0.45),
                 }
               : { x: geom.tipX, y: geom.tipY };
 
-            const tipX = smoothedArrowPos.x + Math.cos(geom.angle) * bounce;
-            const tipY = smoothedArrowPos.y + Math.sin(geom.angle) * bounce;
+            const cosA = Math.cos(smoothedArrowAngle);
+            const sinA = Math.sin(smoothedArrowAngle);
+            const tipX = smoothedArrowPos.x + cosA * bounce;
+            const tipY = smoothedArrowPos.y + sinA * bounce;
 
-            draw3DRoseChevrons(ctx, tipX, tipY, geom.angle, chevronSize, timeMs, alpha);
+            draw3DBlueChevrons(ctx, tipX, tipY, smoothedArrowAngle, chevronSize, timeMs, alpha);
 
             // Position label cleanly behind the tail of the 3D chevron stack
-            const tailX = tipX - Math.cos(geom.angle) * (stackLength + 16);
-            const tailY = tipY - Math.sin(geom.angle) * (stackLength + 16);
+            const tailX = tipX - cosA * (stackLength + 16);
+            const tailY = tipY - sinA * (stackLength + 16);
             drawPillLabel(
               ctx,
               labelText,
               tailX - 85,
               Math.max(82, Math.min(cssHeight - 40, tailY - 12)),
               cssWidth,
-              "#fb7185",
-              "rgba(76, 5, 25, 0.92)",
+              "#60a5fa",
+              "rgba(23, 37, 84, 0.92)",
               alpha
             );
           }
